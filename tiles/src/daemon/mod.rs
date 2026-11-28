@@ -18,7 +18,7 @@ use crate::{
         config::config_router,
         engine::engine_router,
         model::model_router,
-        net::{NetworkState, network_router, start_network_cli},
+        net::{NetworkState, network_router},
         server::server_router,
         session::session_router,
     },
@@ -531,10 +531,7 @@ pub async fn start_server(port: Option<u32>) -> Result<()> {
 
     info!("Daemon server started at {}", dyn_port);
 
-    tokio::spawn(async move {
-        start_network_cli().await?;
-        anyhow::Result::<()>::Ok(())
-    });
+    tokio::spawn(net::start_network_on_boot(shared_state.clone()));
 
     tokio::spawn(engine::on_daemon_start(shared_state.engines.clone()));
 

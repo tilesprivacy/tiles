@@ -10,11 +10,10 @@ use tiles::{
         service,
     },
     daemon::{
-        authz::{create_link_cli, join_request_cli, list_linked_devices_cli, revoke_peers_cli},
         daemon_api, get_or_set_daemon_port,
         net::{
-            fetch_network_status_cli, get_remote_inference_status_cli, share_remote_inference_cli,
-            start_network_cli, stop_network_cli, sync_with_peer_cli, unshare_remote_inference_cli,
+            get_remote_inference_status_cli, share_remote_inference_cli,
+            unshare_remote_inference_cli,
         },
         start_cmd, start_server, status_cmd, stop_cmd, web,
     },
@@ -623,7 +622,18 @@ pub async fn main() -> Result<(), Box<dyn Error>> {
             DataCommands::SetPath { path } => commands::set_data(path.as_str()),
         },
         Some(Commands::Accounts(AccountCommandsGroup::Account(account_args))) => {
-            commands::run_account_commands(account_args).await?;
+            let api = daemon_api().await?;
+            match account_args.command {
+                Some(AccountCommands::Create { nickname }) => {
+                    tiles_cli::create_account(&api, nickname.as_deref()).await?;
+                }
+                Some(AccountCommands::SetNickname { nickname }) => {
+                    tiles_cli::set_account_nickname(&api, &nickname).await?;
+                }
+                None => {
+                    tiles_cli::show_account(&api).await?;
+                }
+            }
         }
         Some(Commands::System(SystemCommands::Update)) => {
             println!("Checking for updates...");
@@ -678,22 +688,25 @@ pub async fn main() -> Result<(), Box<dyn Error>> {
                 }
             }
         }
-        Some(Commands::Sync(SyncCommands::Link(link_args))) => match link_args.command {
-            LinkCommands::Revoke { did } => {
-                revoke_peers_cli(&did).await?;
+        Some(Commands::Sync(SyncCommands::Link(link_args))) => {
+            let api = daemon_api().await?;
+            match link_args.command {
+                LinkCommands::Revoke { did } => {
+                    tiles_cli::revoke_peer(&api, &did).await?;
+                }
+                LinkCommands::Devices => {
+                    tiles_cli::list_linked_devices(&api).await?;
+                }
+                LinkCommands::Create { peer_did } => {
+                    tiles_cli::create_link(&api, peer_did.as_deref()).await?;
+                }
+                LinkCommands::Join { token, nickname } => {
+                    tiles_cli::join_link(&api, &token, nickname.as_deref()).await?;
+                }
             }
-            LinkCommands::Devices => {
-                list_linked_devices_cli().await?;
-            }
-            LinkCommands::Create { peer_did } => {
-                create_link_cli(peer_did).await?;
-            }
-            LinkCommands::Join { token, nickname } => {
-                join_request_cli(token, nickname).await?;
-            }
-        },
+        }
         Some(Commands::Sync(SyncCommands::Sync { did })) => {
-            sync_with_peer_cli(did).await?;
+            tiles_cli::sync_with_peer(&daemon_api().await?, &did).await?;
         }
         Some(Commands::Sync(SyncCommands::Remote(remote_args))) => match remote_args.command {
             RemoteCommands::Share => {
@@ -733,15 +746,16 @@ pub async fn main() -> Result<(), Box<dyn Error>> {
             }
         }
         Some(Commands::System(SystemCommands::Network(network_args))) => {
+            let api = daemon_api().await?;
             match network_args.command {
                 NetworkCommands::Start => {
-                    start_network_cli().await?;
+                    tiles_cli::start_network(&api).await?;
                 }
                 NetworkCommands::Stop => {
-                    stop_network_cli().await?;
+                    tiles_cli::stop_network(&api).await?;
                 }
                 NetworkCommands::Status => {
-                    fetch_network_status_cli().await?;
+                    tiles_cli::show_network_status(&api).await?;
                 }
             }
         }
