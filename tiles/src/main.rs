@@ -24,8 +24,6 @@ use tiles::{
     },
 };
 
-use crate::commands::set_inference_config_to_daemon;
-
 mod commands;
 
 const CLI_HELP_TEMPLATE: &str = concat!(
@@ -603,7 +601,11 @@ pub async fn main() -> Result<(), Box<dyn Error>> {
                 .inspect_err(|e| eprintln!("Tiles failed to run due to {:?}", e))?;
         }
         Some(Commands::GettingStarted(GettingStartedCommands::Ui { web })) => {
-            web::open_cli(web).await?
+            if !web && web::open_desktop_app() {
+                println!("Opening Tiles");
+            } else {
+                tiles_cli::open_web_ui(&daemon_api().await?).await?;
+            }
         }
         Some(Commands::GettingStarted(GettingStartedCommands::Help { command })) => {
             print_help_for_command(&command)?;
@@ -611,15 +613,20 @@ pub async fn main() -> Result<(), Box<dyn Error>> {
         Some(Commands::System(SystemCommands::Health)) => {
             commands::check_health().await?;
         }
-        Some(Commands::System(SystemCommands::Server(server))) => match server.command {
-            ServerCommands::Start => tiles_cli::start_server(&daemon_api().await?).await?,
-            ServerCommands::Stop => tiles_cli::stop_server(&daemon_api().await?).await?,
-            ServerCommands::Daemon { flag } => {
-                set_inference_config_to_daemon(flag.unwrap_or(false))?
+        Some(Commands::System(SystemCommands::Server(server))) => {
+            let api = daemon_api().await?;
+            match server.command {
+                ServerCommands::Start => tiles_cli::start_server(&api).await?,
+                ServerCommands::Stop => tiles_cli::stop_server(&api).await?,
+                ServerCommands::Daemon { flag } => {
+                    tiles_cli::set_server_daemon(&api, flag.unwrap_or(false)).await?
+                }
             }
-        },
+        }
         Some(Commands::Accounts(AccountCommandsGroup::Data(data))) => match data.command {
-            DataCommands::SetPath { path } => commands::set_data(path.as_str()),
+            DataCommands::SetPath { path } => {
+                tiles_cli::set_data_path(&daemon_api().await?, &path).await?;
+            }
         },
         Some(Commands::Accounts(AccountCommandsGroup::Account(account_args))) => {
             let api = daemon_api().await?;

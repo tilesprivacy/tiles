@@ -10,8 +10,7 @@ use tiles::core::account::local::{
 use tiles::core::server::ping;
 use tiles::daemon::{ping as ping_daemon, stop_cmd};
 use tiles::utils::config::{
-    ConfigProvider, DefaultProvider, InferenceConfig, get_inference_config, get_or_create_config,
-    set_user_data_path, update_inference_config,
+    ConfigProvider, DefaultProvider, get_or_create_config, set_user_data_path,
 };
 use tiles::utils::installer::{UpdateInfo, get_update_info, try_update};
 use tiles::utils::uninstaller;
@@ -233,17 +232,6 @@ pub async fn try_app_update() -> Result<()> {
     Ok(())
 }
 
-pub fn set_data(path: &str) {
-    match set_user_data_path(path) {
-        Ok(msg) => {
-            println!("{}", msg.green());
-        }
-        Err(err) => {
-            let error_msg = format!("Error setting memory path due to {:?}", err);
-            println!("{}", error_msg.red());
-        }
-    }
-}
 pub async fn check_health() -> Result<()> {
     health::check_health().await
 }
@@ -262,20 +250,6 @@ pub async fn uninstall_tiles(all: bool) -> Result<()> {
     }
 
     uninstaller::uninstall(all)
-}
-
-#[allow(clippy::field_reassign_with_default)]
-pub fn set_inference_config_to_daemon(is_background: bool) -> Result<()> {
-    let new_inference = if let Some(mut inference_config) = get_inference_config()? {
-        inference_config.daemon = is_background;
-        inference_config
-    } else {
-        let mut inference_config = InferenceConfig::default();
-        inference_config.daemon = is_background;
-        inference_config
-    };
-
-    update_inference_config(new_inference)
 }
 
 #[cfg(test)]

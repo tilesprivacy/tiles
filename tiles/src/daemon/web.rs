@@ -9,7 +9,7 @@ use std::{
     time::Duration,
 };
 
-use anyhow::{Result, bail};
+use anyhow::Result;
 
 use axum::{
     Router,
@@ -26,7 +26,6 @@ use nix::unistd::setsid;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use tiles_cli::open_in_browser;
 use tokio::net::TcpListener;
 use tower_http::{
     services::{ServeDir, ServeFile},
@@ -35,8 +34,8 @@ use tower_http::{
 
 use crate::{
     daemon::{
-        ApiResponse, AppState, daemon_client, daemon_url, no_route, require_json,
-        require_local_host, tilekit_router, wrong_method,
+        ApiResponse, AppState, daemon_url, no_route, require_json, require_local_host,
+        tilekit_router, wrong_method,
     },
     utils::config::{ConfigProvider, DefaultProvider},
 };
@@ -113,24 +112,9 @@ pub async fn fetch_state(client: &Client) -> Option<WebUiState> {
     serde_json::from_value(body["data"].take()).ok()
 }
 
-/// Opens the desktop app, or the web UI in the browser when there's no app or `web` is set
-pub async fn open_cli(web: bool) -> Result<()> {
-    if !web && open_app() {
-        println!("Opening Tiles");
-        return Ok(());
-    }
-    let client = daemon_client().await?;
-    match fetch_state(client).await {
-        Some(WebUiState::Serving { url }) => {
-            println!("Opening {url}");
-            open_in_browser(&url);
-            Ok(())
-        }
-        Some(WebUiState::PortInUse { reason }) => bail!(
-            "The Tiles web UI couldn't start: {reason}. Free the port, then restart Tiles with `tiles daemon stop` and `tiles ui`"
-        ),
-        None => bail!("Couldn't ask the Tiles daemon about the web UI"),
-    }
+/// Opens the desktop app when one is installed locally. Returns `false` to fall back to the web UI
+pub fn open_desktop_app() -> bool {
+    open_app()
 }
 
 /// The desktop app starts the daemon itself. false when there's no app to open here

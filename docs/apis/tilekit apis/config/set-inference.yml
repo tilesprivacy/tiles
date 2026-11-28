@@ -1,0 +1,27 @@
+info:
+  name: set-inference
+  type: http
+  seq: 1
+
+http:
+  method: POST
+  url: "{{tilekit_base_url}}/config/inference"
+  body:
+    type: json
+    data: |-
+      {
+        "daemon": true
+      }
+  auth: inherit
+
+settings:
+  encodeUrl: true
+  timeout: 0
+  followRedirects: true
+  maxRedirects: 5
+  forwardAuthorizationHeader: false
+
+docs:
+  content: |-
+    Configures whether the inference server stays running in the background (`[inference] daemon` in `config.toml`).
+  type: text/markdown

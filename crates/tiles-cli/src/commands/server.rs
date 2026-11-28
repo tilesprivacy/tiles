@@ -1,4 +1,4 @@
-//! `tiles server start` and `tiles server stop`
+//! `tiles server`
 
 use anyhow::Result;
 
@@ -13,6 +13,12 @@ pub async fn start_server(api: &DaemonApi) -> Result<()> {
 /// `tiles server stop`: stops the inference server through the daemon
 pub async fn stop_server(api: &DaemonApi) -> Result<()> {
     println!("{}", api.stop_server().await?);
+    Ok(())
+}
+
+/// `tiles server daemon [FLAG]`: configures whether the inference server stays running in background
+pub async fn set_server_daemon(api: &DaemonApi, daemon: bool) -> Result<()> {
+    api.set_inference_daemon(daemon).await?;
     Ok(())
 }
 

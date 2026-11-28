@@ -1,0 +1,7 @@
+info:
+  name: config
+  type: folder
+  seq: 9
+
+request:
+  auth: inherit

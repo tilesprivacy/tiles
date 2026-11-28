@@ -1,6 +1,6 @@
-//! APIs for the Tiles config, one section per route, starting with llama
+//! APIs for the Tiles config, one section per route
 
-use std::sync::Arc;
+use std::{path::Path, sync::Arc};
 
 use anyhow::Result;
 use axum::{
@@ -14,8 +14,8 @@ use serde_json::{Map, Value, json};
 use crate::{
     daemon::{ApiJson, ApiResponse, AppError, AppState},
     utils::config::{
-        InvalidSetting, LlamaSetting, get_llama_settings, llama_setting_names,
-        update_llama_settings,
+        InferenceConfig, InvalidSetting, LlamaSetting, get_inference_config, get_llama_settings,
+        llama_setting_names, set_user_data_path, update_inference_config, update_llama_settings,
     },
 };
 
@@ -26,6 +26,8 @@ pub fn config_router() -> Router<Arc<AppState>> {
         .route(LLAMA_PATH, get(list_llama_settings))
         .route("/v1/tilekit/config/llama/set", post(set_llama_settings))
         .route("/v1/tilekit/config/llama/reset", post(reset_llama_settings))
+        .route("/v1/tilekit/config/inference", post(set_inference_config))
+        .route("/v1/tilekit/config/data/set-path", post(set_data_path))
 }
 
 async fn list_llama_settings() -> Result<impl IntoResponse, AppError> {
@@ -85,6 +87,46 @@ fn settings_response(settings: Result<Vec<LlamaSetting>>) -> Result<impl IntoRes
     }
 }
 
+#[derive(Deserialize)]
+struct InferenceConfigRequest {
+    daemon: bool,
+}
+
+async fn set_inference_config(
+    ApiJson(body): ApiJson<InferenceConfigRequest>,
+) -> Result<impl IntoResponse, AppError> {
+    let mut config = get_inference_config()
+        .map_err(|err| AppError::InternalServerError(format!("Couldn't use config.toml: {err}")))?
+        .unwrap_or_else(InferenceConfig::default);
+    config.daemon = body.daemon;
+    update_inference_config(config)
+        .map_err(|err| AppError::InternalServerError(format!("Couldn't use config.toml: {err}")))?;
+    Ok(ApiResponse::success(json!({ "daemon": body.daemon })))
+}
+
+#[derive(Deserialize)]
+struct DataPathRequest {
+    path: String,
+}
+
+async fn set_data_path(
+    ApiJson(body): ApiJson<DataPathRequest>,
+) -> Result<impl IntoResponse, AppError> {
+    let path = body.path.trim();
+    let exists = !path.is_empty()
+        && Path::new(path)
+            .try_exists()
+            .map_err(|err| AppError::InternalServerError(err.to_string()))?;
+    if !exists {
+        return Err(AppError::BadRequest(format!("Not a valid path {path}")));
+    }
+    let message = set_user_data_path(path)
+        .map_err(|err| AppError::InternalServerError(format!("Couldn't use config.toml: {err}")))?;
+    Ok(ApiResponse::success(
+        json!({ "path": path, "message": message }),
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -135,5 +177,31 @@ mod tests {
         let (status, body) = call_route(post_json(reset, json!({ "names": ["nope"] }))).await;
         assert_eq!(status, 400);
         assert_eq!(body["reason"], "No setting named nope");
+    }
+
+    #[tokio::test]
+    async fn an_invalid_data_path_is_a_bad_request() {
+        let route = "/v1/tilekit/config/data/set-path";
+        let (status, body) = call_route(post_json(route, json!({ "path": "" }))).await;
+        assert_eq!(status, 400);
+        assert!(
+            body["reason"]
+                .as_str()
+                .unwrap()
+                .contains("Not a valid path")
+        );
+
+        let (status, body) = call_route(post_json(
+            route,
+            json!({ "path": "/definitely/not/a/real/tiles/path" }),
+        ))
+        .await;
+        assert_eq!(status, 400);
+        assert!(
+            body["reason"]
+                .as_str()
+                .unwrap()
+                .contains("Not a valid path")
+        );
     }
 }

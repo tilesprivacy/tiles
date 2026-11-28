@@ -30,7 +30,6 @@ use iroh::Endpoint;
 use iroh_blobs::store::mem::MemStore;
 use iroh_gossip::Gossip;
 use serde::{Deserialize, Serialize};
-use serde_json::json;
 use tiles_cli::take_events;
 use tokio::sync::mpsc::{self, Sender};
 use tokio_rusqlite::rusqlite::Connection;

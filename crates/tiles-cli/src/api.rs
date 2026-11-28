@@ -153,6 +153,19 @@ pub(crate) enum CreateAccountOutcome {
     AlreadyExists(String),
 }
 
+/// check if daemon's web UI is serving or its port was already taken
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub(crate) enum WebUiState {
+    Serving { url: String },
+    PortInUse { reason: String },
+}
+
+#[derive(Deserialize)]
+struct InferenceDaemonResponse {
+    daemon: bool,
+}
+
 impl DaemonApi {
     /// `address` is where the daemon listens, like `http://127.0.0.1:1729`
     pub fn new(client: Client, address: String) -> Self {
@@ -476,6 +489,36 @@ impl DaemonApi {
             return Ok(None);
         }
         response_data(res).await.map(Some)
+    }
+
+    pub(crate) async fn fetch_web_ui_state(&self) -> Result<WebUiState> {
+        let res = self
+            .client
+            .get(format!("{}/v1/tilekit/ui", self.address))
+            .send()
+            .await
+            .context("Could not reach the Tiles daemon")?;
+        response_data(res).await
+    }
+
+    pub(crate) async fn set_inference_daemon(&self, daemon: bool) -> Result<bool> {
+        let res = self
+            .post_json("/v1/tilekit/config/inference", &json!({ "daemon": daemon }))
+            .send()
+            .await
+            .context("Could not reach the Tiles daemon")?;
+        let response: InferenceDaemonResponse = response_data(res).await?;
+        Ok(response.daemon)
+    }
+
+    pub(crate) async fn set_data_path(&self, path: &str) -> Result<String> {
+        let res = self
+            .post_json("/v1/tilekit/config/data/set-path", &json!({ "path": path }))
+            .send()
+            .await
+            .context("Could not reach the Tiles daemon")?;
+        let response: SimpleMessage = response_data(res).await?;
+        Ok(response.message)
     }
 
     pub(crate) fn post_json(&self, path: &str, body: &Value) -> RequestBuilder {
@@ -1186,6 +1229,74 @@ mod tests {
                 .await
                 .unwrap(),
             None
+        );
+    }
+
+    #[tokio::test]
+    async fn web_ui_inference_daemon_and_data_path_routes_work() {
+        let serving = daemon_answering(
+            "GET",
+            "/v1/tilekit/ui",
+            200,
+            json!({
+                "status": "success",
+                "data": { "state": "serving", "url": "http://127.0.0.1:1730" }
+            }),
+        )
+        .await;
+        assert_eq!(
+            api_for(&serving).fetch_web_ui_state().await.unwrap(),
+            WebUiState::Serving {
+                url: "http://127.0.0.1:1730".to_owned(),
+            }
+        );
+
+        let busy = daemon_answering(
+            "GET",
+            "/v1/tilekit/ui",
+            200,
+            json!({
+                "status": "success",
+                "data": { "state": "port_in_use", "reason": "Port 1730 is in use" }
+            }),
+        )
+        .await;
+        assert_eq!(
+            api_for(&busy).fetch_web_ui_state().await.unwrap(),
+            WebUiState::PortInUse {
+                reason: "Port 1730 is in use".to_owned(),
+            }
+        );
+
+        let config_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/tilekit/config/inference"))
+            .and(body_json(json!({ "daemon": true })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "status": "success",
+                "data": { "daemon": true }
+            })))
+            .mount(&config_server)
+            .await;
+
+        Mock::given(method("POST"))
+            .and(path("/v1/tilekit/config/data/set-path"))
+            .and(body_json(json!({ "path": "/tmp/tiles-data" })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "status": "success",
+                "data": {
+                    "path": "/tmp/tiles-data",
+                    "message": "Memory path set successfully at /tmp/tiles-data"
+                }
+            })))
+            .mount(&config_server)
+            .await;
+
+        let api = api_for(&config_server);
+        assert!(api.set_inference_daemon(true).await.unwrap());
+        assert_eq!(
+            api.set_data_path("/tmp/tiles-data").await.unwrap(),
+            "Memory path set successfully at /tmp/tiles-data"
         );
     }
 }
