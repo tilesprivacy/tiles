@@ -17,7 +17,7 @@ pub use browser::open_in_browser;
 pub use commands::account::{create_account, set_account_nickname, show_account};
 pub use commands::config::{get_setting, list_settings, reset_settings, set_settings};
 pub use commands::data::set_data_path;
-pub use commands::ftue::run_ftue;
+pub use commands::ftue::{print_banner, run_ftue};
 pub use commands::link::{create_link, join_link, list_linked_devices, revoke_peer};
 pub use commands::network::{show_network_status, start_network, stop_network, sync_with_peer};
 pub use commands::repl::{

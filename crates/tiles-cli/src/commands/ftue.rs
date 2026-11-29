@@ -43,26 +43,33 @@ const FTUE_DATA_DIR_CHANGE_HINT: &str = "Change data folder later:";
 const FTUE_DATA_DIR_CHANGE_COMMAND: &str = "tiles data set-path <PATH>";
 const FTUE_CUSTOM_DATA_PROMPT: &str = "Use a custom data folder now? [y/N]";
 
+/// Prints the Tiles ASCII banner and version immediately on startup
+pub fn print_banner(version: &str) {
+    let mut output = io::stdout();
+    let _ = write_banner(version, &mut output);
+}
+
+fn write_banner(version: &str, output: &mut impl Write) -> io::Result<()> {
+    writeln!(output, "{}", FTUE_ASCII_ART.blue())?;
+    writeln!(output, "{FTUE_VERSION_TITLE} {version}")?;
+    writeln!(output)
+}
+
 /// Runs first-time onboarding (or prints the returning-user runtime context) through the daemon
-pub async fn run_ftue(api: &DaemonApi, version: &str) -> Result<()> {
+pub async fn run_ftue(api: &DaemonApi) -> Result<()> {
     let stdin = io::stdin();
     let mut input = stdin.lock();
     let mut output = io::stdout();
-    run_ftue_with_io(api, version, &mut input, &mut output).await
+    run_ftue_with_io(api, &mut input, &mut output).await
 }
 
 async fn run_ftue_with_io(
     api: &DaemonApi,
-    version: &str,
     input: &mut impl BufRead,
     output: &mut impl Write,
 ) -> Result<()> {
     let account = api.fetch_local_account().await?;
     let data_dir = api.fetch_data_path().await?;
-
-    writeln!(output, "{}", FTUE_ASCII_ART.blue())?;
-    writeln!(output, "{FTUE_VERSION_TITLE} {version}")?;
-    writeln!(output)?;
 
     match account {
         None => {
@@ -265,6 +272,14 @@ mod tests {
         );
     }
 
+    #[test]
+    fn banner_prints_ascii_art_and_version() {
+        let mut output = Vec::new();
+        write_banner("0.5.3", &mut output).unwrap();
+        let rendered = String::from_utf8(output).unwrap();
+        assert!(rendered.contains("Tiles 0.5.3"));
+    }
+
     #[tokio::test]
     async fn returning_user_prints_account_and_directory() {
         let server = MockServer::start().await;
@@ -289,12 +304,12 @@ mod tests {
         let mut input = Cursor::new(b"" as &[u8]);
         let mut output = Vec::new();
 
-        run_ftue_with_io(&api, "0.5.3", &mut input, &mut output)
+        run_ftue_with_io(&api, &mut input, &mut output)
             .await
             .unwrap();
 
         let rendered = String::from_utf8(output).unwrap();
-        assert!(rendered.contains("Tiles 0.5.3"));
+        assert!(rendered.contains(PRODUCT_DESCRIPTION));
         assert!(rendered.contains("alice (DID: did:key:root)"));
         assert!(rendered.contains("/tmp/tiles-data"));
     }
@@ -344,7 +359,7 @@ mod tests {
         let mut input = Cursor::new(b"\nalice\n\n" as &[u8]);
         let mut output = Vec::new();
 
-        run_ftue_with_io(&api, "0.5.3", &mut input, &mut output)
+        run_ftue_with_io(&api, &mut input, &mut output)
             .await
             .unwrap();
 
@@ -398,7 +413,7 @@ mod tests {
         let mut input = Cursor::new(b"bob\ny\n/custom/data\n" as &[u8]);
         let mut output = Vec::new();
 
-        run_ftue_with_io(&api, "0.5.3", &mut input, &mut output)
+        run_ftue_with_io(&api, &mut input, &mut output)
             .await
             .unwrap();
 

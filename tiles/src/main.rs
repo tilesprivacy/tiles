@@ -521,8 +521,9 @@ pub async fn main() -> Result<(), Box<dyn Error>> {
                 remote: cli.flags.remote,
             };
 
+            tiles_cli::print_banner(env!("CARGO_PKG_VERSION"));
             let api = daemon_api().await?;
-            tiles_cli::run_ftue(&api, env!("CARGO_PKG_VERSION"))
+            tiles_cli::run_ftue(&api)
                 .await
                 .inspect_err(|e| eprintln!("Failed to setup Tiles due to {:?}", e))?;
             let _ = commands::try_app_update().await;
@@ -545,8 +546,9 @@ pub async fn main() -> Result<(), Box<dyn Error>> {
                 llama_config: llama_config_from_flags(&flags),
                 remote: flags.remote,
             };
+            tiles_cli::print_banner(env!("CARGO_PKG_VERSION"));
             let api = daemon_api().await?;
-            tiles_cli::run_ftue(&api, env!("CARGO_PKG_VERSION"))
+            tiles_cli::run_ftue(&api)
                 .await
                 .inspect_err(|e| eprintln!("Failed to setup Tiles due to {:?}", e))?;
 
