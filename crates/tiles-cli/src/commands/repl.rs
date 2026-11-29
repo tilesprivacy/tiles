@@ -1,13 +1,16 @@
 //! What the slash commands do and print
 
 use std::env;
-use std::io;
+use std::io::{self, Write};
 use std::path::Path;
 
 use anyhow::{Result, bail};
 use owo_colors::OwoColorize;
 
-use crate::api::{AtprotoAccount, DaemonApi, Session, SessionChats, ShareOutcome, ShareVisibility};
+use crate::api::{
+    AtprotoAccount, DaemonApi, PromptEvent, Session, SessionChats, ShareOutcome, ShareVisibility,
+    Skill,
+};
 use crate::atproto::sign_in;
 
 /// A saved session loaded from the daemon for `/resume`
@@ -206,6 +209,149 @@ fn loaded_session_from_chats(session_id: &str, delta: SessionChats) -> Result<Lo
     })
 }
 
+/// `/resume <sessionId>` through the daemon: prints the saved history and resumes the
+/// session on the daemon's running agent
+pub async fn resume_daemon_session(
+    api: &DaemonApi,
+    args: &[&str],
+    modelfile: Option<&str>,
+) -> Result<LoadedSession> {
+    let loaded = load_session_history(api, args).await?;
+    api.resume_session(&loaded.id, modelfile).await?;
+    Ok(loaded)
+}
+
+/// `/reasoning <level>`: updates the daemon agent's thinking level and returns the active level
+pub async fn set_reasoning_command(api: &DaemonApi, args: &[&str]) -> Result<String> {
+    let requested = parse_reasoning_level(args)?;
+    let actual = api.set_thinking_level(requested).await?;
+    println!("{}", reasoning_outcome_line(&actual));
+    Ok(actual)
+}
+
+fn parse_reasoning_level(args: &[&str]) -> Result<&'static str> {
+    let Some((_cmd, rest)) = args.split_first() else {
+        bail!("Not a valid command");
+    };
+    let Some(level) = rest.first().copied().filter(|s| !s.trim().is_empty()) else {
+        bail!("Please provide Reasoning effort (low, medium, high)");
+    };
+    match level.to_lowercase().as_str() {
+        "low" => Ok("low"),
+        "medium" => Ok("medium"),
+        "high" => Ok("high"),
+        _ => bail!("Invalid Reasoning value, use /help"),
+    }
+}
+
+fn reasoning_outcome_line(level: &str) -> String {
+    match level {
+        "low" | "medium" | "high" => "Reasoning settings updated successfully".to_owned(),
+        other => format!(
+            "Pi reported reasoning level '{other}', which Tiles does not recognize; leaving it unchanged"
+        ),
+    }
+}
+
+/// `/skills`: lists the skills loaded by the daemon's agent
+pub async fn show_skills(api: &DaemonApi) -> Result<()> {
+    let skills = api.fetch_skills().await?;
+    for line in skill_list_lines(&skills) {
+        println!("{line}");
+    }
+    Ok(())
+}
+
+fn skill_list_lines(skills: &[Skill]) -> Vec<String> {
+    if skills.is_empty() {
+        return vec!["No skills found".to_owned()];
+    }
+    skills
+        .iter()
+        .enumerate()
+        .map(|(index, skill)| {
+            format!(
+                "{}. {}{} - {}",
+                (index + 1).purple(),
+                "$".yellow(),
+                skill.name.bright_green(),
+                skill.description.bright_cyan()
+            )
+        })
+        .collect()
+}
+
+/// Starts a fresh chat session in the daemon, returning the new session id
+pub async fn start_new_session(api: &DaemonApi, modelfile: Option<&str>) -> Result<String> {
+    api.create_session(modelfile).await
+}
+
+/// Sends a prompt through the daemon and streams the rendered reply to stdout
+pub async fn send_prompt(api: &DaemonApi, message: &str) -> Result<()> {
+    let mut stdout = io::stdout();
+    let mut render_error: Option<io::Error> = None;
+    api.stream_prompt(message, |event| {
+        if render_error.is_none()
+            && let Err(err) = render_prompt_event(&event, &mut stdout)
+        {
+            render_error = Some(err);
+        }
+    })
+    .await?;
+    if let Some(err) = render_error {
+        return Err(err.into());
+    }
+    Ok(())
+}
+
+/// Renders one streamed daemon prompt event to a terminal writer
+pub fn render_prompt_event(event: &PromptEvent, output: &mut impl Write) -> io::Result<()> {
+    match event {
+        PromptEvent::TextStart => {
+            writeln!(output)?;
+            writeln!(output, "{}\n", "**[Answer]**".bold())?;
+        }
+        PromptEvent::TextDelta(delta) => {
+            write!(output, "{delta}")?;
+            output.flush()?;
+        }
+        PromptEvent::ThinkingStart => {
+            writeln!(output)?;
+            writeln!(output, "{}\n", "**[Reasoning]**".dimmed())?;
+        }
+        PromptEvent::ThinkingDelta(delta) => {
+            write!(output, "{}", delta.dimmed())?;
+            output.flush()?;
+        }
+        PromptEvent::ThinkingEnd => {
+            writeln!(output)?;
+        }
+        PromptEvent::ToolcallStart => {
+            writeln!(output)?;
+            writeln!(output, "{}", "**[Tool Calling]**".dimmed())?;
+        }
+        PromptEvent::ToolcallDelta(delta) => {
+            write!(output, "{}", delta.dimmed())?;
+            output.flush()?;
+        }
+        PromptEvent::TurnEnd => {
+            writeln!(output, "\n")?;
+        }
+        PromptEvent::SaveFailed(reason) => {
+            writeln!(
+                output,
+                "\n{}",
+                format!("Couldn't save chat: {reason}").yellow()
+            )?;
+        }
+        PromptEvent::Error(reason) => {
+            writeln!(output, "\n{}", format!("Error: {reason}").red())?;
+        }
+        PromptEvent::TextEnd | PromptEvent::ToolcallEnd | PromptEvent::AgentSettled => {}
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use crate::api::{ChatMessage, SessionDetails};
@@ -334,5 +480,57 @@ mod tests {
         assert_eq!(loaded.history, "hi there");
         assert_eq!(loaded.last_chat_id.as_deref(), Some("c2"));
         assert_eq!(loaded.snapshot.as_deref(), Some("{}"));
+    }
+
+    #[test]
+    fn reasoning_parses_known_levels_and_formats_fallback() {
+        assert!(parse_reasoning_level(&["reasoning"]).is_err());
+        assert!(parse_reasoning_level(&["reasoning", "ultra"]).is_err());
+        assert_eq!(
+            parse_reasoning_level(&["reasoning", "High"]).unwrap(),
+            "high"
+        );
+        assert_eq!(
+            reasoning_outcome_line("medium"),
+            "Reasoning settings updated successfully"
+        );
+        assert!(reasoning_outcome_line("off").contains("'off'"));
+    }
+
+    #[test]
+    fn skill_list_formats_empty_and_loaded_skills() {
+        assert_eq!(skill_list_lines(&[]), ["No skills found"]);
+
+        let lines = skill_list_lines(&[Skill {
+            name: "review".to_owned(),
+            description: "Check a diff".to_owned(),
+        }]);
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].contains("review"));
+        assert!(lines[0].contains("Check a diff"));
+    }
+
+    #[test]
+    fn render_prompt_event_writes_reasoning_answer_and_errors() {
+        let mut out = Vec::new();
+        for event in [
+            PromptEvent::ThinkingStart,
+            PromptEvent::ThinkingDelta("plan".to_owned()),
+            PromptEvent::ThinkingEnd,
+            PromptEvent::TextStart,
+            PromptEvent::TextDelta("42".to_owned()),
+            PromptEvent::TurnEnd,
+            PromptEvent::SaveFailed("disk full".to_owned()),
+            PromptEvent::Error("aborted".to_owned()),
+        ] {
+            render_prompt_event(&event, &mut out).unwrap();
+        }
+        let rendered = String::from_utf8(out).unwrap();
+        assert!(rendered.contains("**[Reasoning]**"));
+        assert!(rendered.contains("plan"));
+        assert!(rendered.contains("**[Answer]**"));
+        assert!(rendered.contains("42"));
+        assert!(rendered.contains("Couldn't save chat: disk full"));
+        assert!(rendered.contains("Error: aborted"));
     }
 }
