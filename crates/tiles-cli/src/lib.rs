@@ -28,4 +28,4 @@ pub use commands::repl::{
 pub use commands::server::{set_server_daemon, start_server, stop_server};
 pub use commands::ui::open_web_ui;
 pub use input::{InputType, TilesHinter, create_line_editor, handle_input};
-pub use sse::{take_events, take_raw_events};
+pub use sse::{take_events, take_raw_events, take_raw_events_bytes};

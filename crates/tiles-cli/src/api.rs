@@ -8,7 +8,7 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value, json};
 
-use crate::sse::take_raw_events;
+use crate::sse::take_raw_events_bytes;
 
 /// The running daemon's HTTP API, as the CLI calls it
 #[derive(Debug, Clone)]
@@ -713,16 +713,12 @@ impl DaemonApi {
         }
 
         let mut res = res;
-        let mut pending = String::new();
+        let mut pending = Vec::new();
         while let Some(chunk) = res.chunk().await? {
-            pending.push_str(&String::from_utf8_lossy(&chunk));
-            for (name, raw) in take_raw_events(&mut pending) {
+            pending.extend_from_slice(&chunk);
+            for (name, raw) in take_raw_events_bytes(&mut pending) {
                 if let Some(event) = parse_prompt_event(&name, &raw) {
-                    let settled = matches!(event, PromptEvent::AgentSettled);
                     on_event(event);
-                    if settled {
-                        return Ok(());
-                    }
                 }
             }
         }
@@ -1731,6 +1727,45 @@ mod tests {
                 PromptEvent::SaveFailed("db locked".to_owned()),
                 PromptEvent::Error("Pi didn't take the prompt".to_owned()),
                 PromptEvent::AgentSettled,
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn stream_prompt_delivers_save_failed_after_agent_settled() {
+        let server = MockServer::start().await;
+        let sse_body = concat!(
+            "event: message_update\n",
+            "data: {\"type\":\"message_update\",\"assistantMessageEvent\":{\"type\":\"text_delta\",\"delta\":\"café\"}}\n\n",
+            "event: agent_settled\n",
+            "data: {\"type\":\"agent_settled\"}\n\n",
+            "event: save_failed\n",
+            "data: {\"type\":\"save_failed\",\"reason\":\"disk full\"}\n\n",
+        );
+
+        Mock::given(method("POST"))
+            .and(path("/v1/tilekit/agent/prompt"))
+            .and(body_json(json!({ "message": "hi" })))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_string(sse_body),
+            )
+            .mount(&server)
+            .await;
+
+        let mut events = Vec::new();
+        api_for(&server)
+            .stream_prompt("hi", |event| events.push(event))
+            .await
+            .unwrap();
+
+        assert_eq!(
+            events,
+            vec![
+                PromptEvent::TextDelta("café".to_owned()),
+                PromptEvent::AgentSettled,
+                PromptEvent::SaveFailed("disk full".to_owned()),
             ]
         );
     }

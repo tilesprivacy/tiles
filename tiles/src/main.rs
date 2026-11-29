@@ -509,7 +509,7 @@ pub async fn main() -> Result<(), Box<dyn Error>> {
 
     let daemon_port = get_or_set_daemon_port();
     log::info!("DAEMON PORT: {}", daemon_port);
-    let db_conn = core::init()?;
+    let _ = core::init()?;
 
     match cli.command {
         None => {
@@ -528,6 +528,8 @@ pub async fn main() -> Result<(), Box<dyn Error>> {
                 .inspect_err(|e| eprintln!("Failed to setup Tiles due to {:?}", e))?;
             let _ = commands::try_app_update().await;
 
+            // Re-open storage after FTUE in case onboarding selected a custom data directory
+            let db_conn = core::init()?;
             core::init_account(&db_conn)
                 .inspect_err(|e| eprintln!("Tiles core init failed due to {:?}", e))?;
             if !cli.flags.no_repl {
@@ -552,6 +554,8 @@ pub async fn main() -> Result<(), Box<dyn Error>> {
                 .await
                 .inspect_err(|e| eprintln!("Failed to setup Tiles due to {:?}", e))?;
 
+            // Re-open storage after FTUE in case onboarding selected a custom data directory
+            let db_conn = core::init()?;
             core::init_account(&db_conn)
                 .inspect_err(|e| eprintln!("Tiles core init failed due to {:?}", e))?;
             repl::run(run_args, &db_conn)

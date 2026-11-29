@@ -12,11 +12,12 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
 use crate::{
+    core::{account::local::get_root_user_details, init_account, storage::db::init_db},
     daemon::{ApiJson, ApiResponse, AppError, AppState},
     utils::config::{
         ConfigProvider, DefaultProvider, InferenceConfig, InvalidSetting, LlamaSetting,
-        get_inference_config, get_llama_settings, llama_setting_names, set_user_data_path,
-        update_inference_config, update_llama_settings,
+        get_inference_config, get_llama_settings, get_or_create_config, llama_setting_names,
+        set_user_data_path, update_inference_config, update_llama_settings,
     },
 };
 
@@ -137,6 +138,20 @@ async fn set_data_path(
     }
     let message = set_user_data_path(path)
         .map_err(|err| AppError::InternalServerError(format!("Couldn't use config.toml: {err}")))?;
+    // Initialize SQLite databases (and sync any existing local account) in the newly selected directory
+    let db_conn = init_db().map_err(|err| {
+        AppError::InternalServerError(format!("Couldn't initialize storage in {path}: {err}"))
+    })?;
+    let config = get_or_create_config(DefaultProvider)
+        .map_err(|err| AppError::InternalServerError(format!("Couldn't use config.toml: {err}")))?;
+    let root_user = get_root_user_details(&config).map_err(|err| {
+        AppError::InternalServerError(format!("Couldn't read root account: {err}"))
+    })?;
+    if !root_user.id.is_empty() {
+        init_account(&db_conn).map_err(|err| {
+            AppError::InternalServerError(format!("Couldn't sync account to storage: {err}"))
+        })?;
+    }
     Ok(ApiResponse::success(
         json!({ "path": path, "message": message }),
     ))
