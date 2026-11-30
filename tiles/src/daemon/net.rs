@@ -14,7 +14,6 @@ use crate::core::storage::db::get_db_conn;
 use crate::daemon::server::ping_server;
 use crate::daemon::{
     ApiJson, ApiResponse, AppError, AppState, SimpleResponse, daemon_client, daemon_url,
-    sse::take_events,
 };
 use anyhow::{Context, Result, anyhow};
 use axum::response::Sse;
@@ -32,6 +31,7 @@ use iroh_blobs::store::mem::MemStore;
 use iroh_gossip::Gossip;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use tiles_cli::take_events;
 use tokio::sync::mpsc::{self, Sender};
 use tokio_rusqlite::rusqlite::Connection;
 use tokio_stream::wrappers::ReceiverStream;
