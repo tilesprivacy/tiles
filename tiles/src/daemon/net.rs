@@ -45,9 +45,6 @@ pub struct NetworkState {
     pub endpoint: Endpoint,
     pub gossip: Gossip,
     pub blob_mem_store: MemStore,
-    // Token to cancel the consuming of remote inference
-    // TODO: move it inside remote_inference
-    pub disconnect_remote_inference_token: Option<CancellationToken>,
     pub remote_inference: Arc<RemoteInference>,
 }
 
@@ -180,7 +177,6 @@ async fn do_start_network(
                 endpoint: endpoint.clone(),
                 gossip,
                 blob_mem_store: mem_store,
-                disconnect_remote_inference_token: None,
                 remote_inference: remote_inference.clone(),
             });
 
@@ -330,17 +326,42 @@ pub async fn connect_remote_inference(
         ));
     }
 
-    if let Some(net_state) = state.network_state.write().await.as_mut() {
+    if let Some(net_state) = state.network_state.read().await.as_ref() {
+        // if is_connect_to_remote_inference(net_state).await {
+        //     return Err(AppError::AlreadyExists(
+        //         "Already connected to a peer, please disconnect and reconnect".to_string(),
+        //     ));
+        // }
         let endpoint = net_state.endpoint.clone();
 
+        let mut token_guard = net_state
+            .remote_inference
+            .client_disconnect_token
+            .lock()
+            .await;
+
+        if let Some(_host_token) = token_guard.as_ref() {
+            return Err(AppError::AlreadyExists(
+                "Already connected to a peer, please disconnect and reconnect".to_string(),
+            ));
+        }
         let disconnect_token = CancellationToken::new();
         let token = params.token.clone();
         // create a channel for streaming response
         let (tx, rx) = mpsc::channel::<Event>(10);
         let disconnect_token_clone = disconnect_token.clone();
+        let inference = Arc::clone(&net_state.remote_inference);
+        *token_guard = Some(disconnect_token.clone());
+        drop(token_guard);
         // start a task, and start connect
-        tokio::spawn(connect(token, endpoint, disconnect_token_clone, tx));
-        net_state.disconnect_remote_inference_token = Some(disconnect_token.clone());
+        tokio::spawn(async move {
+            let _res = connect(token, endpoint, disconnect_token_clone, tx).await;
+            let mut token_guard = inference.client_disconnect_token.lock().await;
+            if let Some(client_token) = token_guard.take() {
+                client_token.cancel();
+            }
+        });
+
         let cancel_on_close = disconnect_token.drop_guard();
 
         let stream = async_stream::stream! {
@@ -362,15 +383,27 @@ pub async fn connect_remote_inference(
 pub async fn disconnect_remote_inference(
     State(state): State<Arc<AppState>>,
 ) -> Result<impl IntoResponse, AppError> {
-    if let Some(net_state) = state.network_state.write().await.as_mut()
-        && let Some(token) = net_state.disconnect_remote_inference_token.take()
-    {
-        token.cancel();
+    if let Some(net_state) = state.network_state.read().await.as_ref() {
+        let token_guard = net_state
+            .remote_inference
+            .client_disconnect_token
+            .lock()
+            .await;
+        if let Some(client_token) = token_guard.as_ref() {
+            client_token.cancel();
+        } else {
+            return Err(AppError::NotFound(
+                "Not connected to any peer for inference".to_string(),
+            ));
+        }
+        Ok(ApiResponse::success(SimpleResponse {
+            message: "Remote inference disconnected".to_string(),
+        }))
+    } else {
+        Err(AppError::CannotProcess(
+            "Failed to fetch the network state".to_string(),
+        ))
     }
-
-    Ok(ApiResponse::success(SimpleResponse {
-        message: "Remote inference disconnected".to_string(),
-    }))
 }
 
 async fn is_network_up(state: Arc<AppState>) -> bool {
@@ -390,6 +423,7 @@ async fn is_remote_inference_running(net_state: &NetworkState) -> bool {
         .await
         .is_some()
 }
+
 pub async fn share_remote_inference(
     State(state): State<Arc<AppState>>,
 ) -> Result<impl IntoResponse, AppError> {
@@ -406,30 +440,63 @@ pub async fn share_remote_inference(
 }
 
 async fn share_remote_inference_ready(state: Arc<AppState>) -> Result<impl IntoResponse, AppError> {
-    if let Some(net_state) = state.network_state.write().await.as_mut() {
-        if is_remote_inference_running(net_state).await {
-            return Err(AppError::AlreadyExists(
-                "Remote inference is already shared".to_string(),
+    let (endpoint, inference) = {
+        let network_state = state.network_state.read().await;
+        let net_state = network_state.as_ref().ok_or_else(|| {
+            AppError::ServiceUnavailable("Network not up, please start network".to_string())
+        })?;
+        if !net_state.is_endpoint_running || net_state.endpoint.is_closed() {
+            return Err(AppError::ServiceUnavailable(
+                "Network not up, please start network".to_string(),
             ));
         }
-        let endpoint = net_state.endpoint.clone();
-        endpoint.online().await;
-        endpoint.set_alpns(get_full_alpns());
-        let disconnect_token = CancellationToken::new();
-        let ticket = create_endpoint_ticket(endpoint);
+        (
+            net_state.endpoint.clone(),
+            Arc::clone(&net_state.remote_inference),
+        )
+    };
+
+    match tokio::time::timeout(Duration::from_secs(API_TIMEOUT as u64), endpoint.online()).await {
+        Ok(_) => (),
+        Err(err) => {
+            log::error!(
+                "Error due to timeout waiting for endpoint to be online, reason {:?}",
+                err
+            );
+            return Err(AppError::RequestTimeout);
+        }
+    };
+    // This is to make sure we are dealing with the same remote inference clone after the endpoint online check
+    if let Some(net_state) = state.network_state.read().await.as_ref() {
+        if !net_state.is_endpoint_running
+            || net_state.endpoint.is_closed()
+            || !Arc::ptr_eq(&inference, &net_state.remote_inference)
+        {
+            return Err(AppError::ServiceUnavailable(
+                "Network not up, please start network".to_string(),
+            ));
+        }
         let mut token_guard = net_state
             .remote_inference
             .host_disconnect_token
             .lock()
             .await;
-        *token_guard = Some(disconnect_token);
+        if let Some(_token) = token_guard.as_ref() {
+            return Err(AppError::AlreadyExists(
+                "Remote inference is already shared".to_string(),
+            ));
+        }
 
+        endpoint.set_alpns(get_full_alpns());
+        let disconnect_token = CancellationToken::new();
+        let ticket = create_endpoint_ticket(endpoint);
+        *token_guard = Some(disconnect_token);
         let mut ticket_guard = net_state.remote_inference.ticket.lock().await;
         *ticket_guard = Some(ticket.clone());
         Ok(ApiResponse::success(SimpleResponse { message: ticket }))
     } else {
-        Err(AppError::CannotProcess(
-            "Failed to fetch the network state".to_string(),
+        Err(AppError::ServiceUnavailable(
+            "Network not up, please start network".to_string(),
         ))
     }
 }
@@ -992,6 +1059,12 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(stop.status(), StatusCode::OK);
+
+        let share_after_stop = share_remote_inference_ready(state).await;
+        assert!(matches!(
+            share_after_stop,
+            Err(AppError::ServiceUnavailable(_))
+        ));
     }
 
     #[tokio::test]

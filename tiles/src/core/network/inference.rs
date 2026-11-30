@@ -33,6 +33,7 @@ pub const ALPN: &[u8] = b"remote-inference/v2";
 pub struct RemoteInference {
     pub host_disconnect_token: Mutex<Option<CancellationToken>>,
     pub ticket: Mutex<Option<String>>,
+    pub client_disconnect_token: Mutex<Option<CancellationToken>>,
 }
 
 impl RemoteInference {
@@ -40,6 +41,7 @@ impl RemoteInference {
         Self {
             host_disconnect_token: Mutex::new(None),
             ticket: Mutex::new(None),
+            client_disconnect_token: Mutex::new(None),
         }
     }
 }
@@ -117,7 +119,14 @@ impl ProtocolHandler for RemoteInference {
 
 async fn share(mut iroh_send: SendStream, mut iroh_recv: RecvStream) -> Result<()> {
     let addr = format!("127.0.0.1:{}", PY_PORT);
-    let mut local_tcp = TcpStream::connect(addr).await?;
+    let mut local_tcp = match TcpStream::connect(addr).await {
+        Ok(stream) => stream,
+        Err(err) => {
+            // reset stream, so err can be received by client
+            let _ = iroh_send.reset(0_u32.into());
+            return Err(err.into());
+        }
+    };
 
     let (mut local_read, mut local_write) = local_tcp.split();
     let conn_id = Uuid::now_v7().to_string();
@@ -147,7 +156,18 @@ pub async fn connect(
     event_sender: Sender<Event>,
 ) -> Result<()> {
     // TODO: Will add support for UCAN tokens token in nxt phase
-    let ticket: EndpointTicket = token.parse()?;
+    let ticket: EndpointTicket = match token.parse() {
+        Ok(endpoint_ticket) => endpoint_ticket,
+        Err(err) => {
+            handle_inference_error(
+                &event_sender,
+                "Failed to parse the ticket",
+                &err.to_string(),
+            )
+            .await;
+            anyhow::bail!(err);
+        }
+    };
 
     let addr = format!("127.0.0.1:{}", TCP_PROXY_PORT);
 
