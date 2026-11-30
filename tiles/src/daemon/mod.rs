@@ -90,6 +90,8 @@ pub struct AppState {
     pub resumed_chat: Mutex<Option<session::ResumedChat>>,
     /// Off in tests, which must never stop a model server the user is running
     pub can_stop_model_server: bool,
+    /// Off in tests to keep real chats untouched
+    pub saves_turns: bool,
     pub web_ui: web::WebUiState,
     pub models: model::Models,
     pub engines: Arc<engine::Engines>,
@@ -112,6 +114,7 @@ impl AppState {
             login: None.into(),
             resumed_chat: Mutex::new(None),
             can_stop_model_server: false,
+            saves_turns: false,
             web_ui: web::WebUiState::Serving {
                 url: format!("http://127.0.0.1:{}", web::UI_PORT),
             },
@@ -508,6 +511,7 @@ pub async fn start_server(port: Option<u32>) -> Result<()> {
         login: None.into(),
         resumed_chat: Mutex::new(None),
         can_stop_model_server: true,
+        saves_turns: true,
         web_ui: web_ui_state,
         models,
         engines,
@@ -960,7 +964,11 @@ mod tests {
 
     #[tokio::test]
     async fn state_changing_agent_routes_refuse_get() {
-        for path in ["/v1/tilekit/agent/start", "/v1/tilekit/agent/end_session"] {
+        for path in [
+            "/v1/tilekit/agent/start",
+            "/v1/tilekit/agent/end_session",
+            "/v1/tilekit/agent/thinking-level",
+        ] {
             let (status, body) = call("GET", path, None).await;
             assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED, "{path}");
             assert_eq!(body["status"], "failed");
