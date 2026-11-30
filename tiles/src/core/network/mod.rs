@@ -1,7 +1,7 @@
 //! The main module for networking
 
 pub mod ticket;
-use std::{collections::HashMap, str::FromStr, time::Duration};
+use std::{collections::HashMap, str::FromStr, sync::Arc, time::Duration};
 
 use anyhow::{Context, Result, anyhow};
 use axum::body::Bytes;
@@ -18,6 +18,7 @@ use iroh_gossip::{
     api::{Event, GossipReceiver, GossipSender, GossipTopic},
 };
 use iroh_mdns_address_lookup::{DiscoveryEvent, MdnsAddressLookup};
+use iroh_tickets::endpoint::EndpointTicket;
 use log::info;
 
 use tokio::sync::{
@@ -37,7 +38,7 @@ use crate::{
             },
         },
         chats::{SyncOp, create_db_channel, get_last_row_counter},
-        network::{inference::RemoteInference, ticket::EndpointUserData},
+        network::{self, inference::RemoteInference, ticket::EndpointUserData},
         storage::db::{DBTYPE, get_db_conn},
     },
     daemon::net::{API_TIMEOUT, NetworkApiEvent},
@@ -612,6 +613,7 @@ pub async fn start_network(
     user: crate::core::account::local::User,
     endpoint: Endpoint,
     caller_resp_sender: tokio::sync::mpsc::Sender<NetworkApiEvent>,
+    remote_inference: Arc<RemoteInference>,
 ) -> Result<()> {
     let did = if cfg!(debug_assertions) {
         let pub_key = endpoint.id();
@@ -625,7 +627,8 @@ pub async fn start_network(
 
     let network_topic = format!("tiles:{}", did);
     let network_topic_id = create_topic_id(&network_topic);
-    let (gossip, router_recv, store) = create_tiles_gossip_endpoint(&endpoint).await?;
+    let (gossip, router_recv, store) =
+        create_tiles_gossip_endpoint(&endpoint, remote_inference).await?;
     let (gossip_network_sender, gossip_network_receiver) =
         gossip.subscribe(network_topic_id, vec![]).await?.split();
 
@@ -904,6 +907,7 @@ pub async fn sync(
 /// Router with gossip and blob protocol
 pub(crate) async fn create_tiles_gossip_endpoint(
     endpoint: &Endpoint,
+    remote_inference: Arc<RemoteInference>,
 ) -> Result<(Gossip, Router, MemStore)> {
     let gossip = Gossip::builder().spawn(endpoint.clone());
     let store = MemStore::new();
@@ -911,10 +915,28 @@ pub(crate) async fn create_tiles_gossip_endpoint(
     let recv_router = Router::builder(endpoint.clone())
         .accept(iroh_gossip::ALPN, gossip.clone())
         .accept(iroh_blobs::ALPN, blobs.clone())
-        // .accept(RemoteInference::get_alpn(), RemoteInference)
+        .accept(network::inference::ALPN, remote_inference)
         .spawn();
 
     Ok((gossip, recv_router, store))
+}
+
+// Full alpns used for starting a network
+pub fn get_full_alpns() -> Vec<Vec<u8>> {
+    vec![
+        iroh_gossip::ALPN.to_vec(),
+        iroh_blobs::ALPN.to_vec(),
+        network::inference::ALPN.to_vec(),
+    ]
+}
+
+pub fn get_unshare_alpns() -> Vec<Vec<u8>> {
+    vec![iroh_gossip::ALPN.to_vec(), iroh_blobs::ALPN.to_vec()]
+}
+pub fn create_endpoint_ticket(endpoint: Endpoint) -> String {
+    let addr = endpoint.addr();
+    info!("Endpoint addr:\n{:?}", addr);
+    EndpointTicket::from(addr).to_string()
 }
 
 fn create_topic_id(topic_name: &str) -> TopicId {
@@ -1341,6 +1363,7 @@ async fn on_sync_send_delta_info(
 #[cfg(test)]
 mod tests {
 
+    use std::sync::Arc;
     use std::time::Duration;
 
     use futures_util::StreamExt;
@@ -1351,6 +1374,7 @@ mod tests {
     use iroh_gossip::{Gossip, TopicId, api::Event};
     use tokio::sync::mpsc;
 
+    use crate::core::network::inference::RemoteInference;
     use crate::core::{
         chats::SyncOp,
         network::{
@@ -1569,12 +1593,13 @@ mod tests {
             .unwrap()
             .add(address_lookup);
 
+        let inference = Arc::new(RemoteInference::new());
         let (_provider_gossip, provider_router, provider_store) =
-            super::create_tiles_gossip_endpoint(&provider_endpoint)
+            super::create_tiles_gossip_endpoint(&provider_endpoint, inference.clone())
                 .await
                 .unwrap();
         let (_downloader_gossip, downloader_router, downloader_store) =
-            super::create_tiles_gossip_endpoint(&downloader_endpoint)
+            super::create_tiles_gossip_endpoint(&downloader_endpoint, inference.clone())
                 .await
                 .unwrap();
 
