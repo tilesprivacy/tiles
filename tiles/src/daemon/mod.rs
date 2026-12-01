@@ -37,7 +37,6 @@ use axum::{
     routing::{get, post},
 };
 use axum_macros::{FromRequest, debug_handler};
-use iroh_tickets::endpoint::EndpointTicket;
 use log::info;
 use nix::unistd::setsid;
 use reqwest::Client;
@@ -70,12 +69,7 @@ pub mod server;
 pub mod session;
 pub mod web;
 use crate::{
-    core::{
-        account::{atproto::AtCallbackParams, local::get_current_user},
-        network::{self, create_endpoint, share},
-        service,
-        storage::db::get_db_conn,
-    },
+    core::{account::atproto::AtCallbackParams, service},
     utils::config::{
         ConfigProvider, DefaultProvider, ModelCacheError, get_config_json, get_model_cache,
     },
@@ -86,10 +80,6 @@ pub struct AppState {
     /// from launchd all land here, and a one-shot panics on the second of them
     pub shutdown_sender: watch::Sender<bool>,
     pub vsn: String,
-    //TODO: refactor the remote infy related fields
-    pub remote_ticket: Mutex<Option<String>>,
-    pub remote_running: Mutex<bool>,
-    pub remote_shutdown_sender: Mutex<Option<oneshot::Sender<bool>>>,
     pub agent: AsyncMutex<Option<PiAgent>>,
     /// The model the running agent was started with. Kept outside the agent lock, so
     /// saving a chat never waits behind a streaming reply
@@ -119,9 +109,6 @@ impl AppState {
         Self {
             shutdown_sender: watch::channel(false).0,
             vsn: env!("CARGO_PKG_VERSION").to_owned(),
-            remote_ticket: Mutex::new(None),
-            remote_shutdown_sender: Mutex::new(None),
-            remote_running: Mutex::new(false),
             agent: None.into(),
             agent_model: Mutex::new(None),
             login: None.into(),
@@ -260,7 +247,6 @@ pub struct RemoteStatus {
     running: bool,
     ticket: Option<String>,
 }
-const ALPN: &[u8] = b"remote-link/v1";
 
 const DEFAULT_DAEMON_PORT: u32 = 1729;
 
@@ -320,10 +306,6 @@ fn router(state: Arc<AppState>) -> Router {
         .route("/config", get(get_config))
         .route("/shutdown", post(shutdown))
         .route("/model-cache-path", get(get_model_cache_path))
-        .route("/remote-share", post(share_remote_inference))
-        .route("/remote-unshare", post(unshare_remote_inference))
-        .route("/remote-status", get(show_remote_status))
-        .route("/connect-remote", post(connect_remote_inference))
         .merge(tilekit_router())
         .route_layer(middleware::from_fn(require_json))
         .fallback(no_route)
@@ -528,9 +510,6 @@ pub async fn start_server(port: Option<u32>) -> Result<()> {
     let state = AppState {
         shutdown_sender: shutdown_tx,
         vsn: env!("CARGO_PKG_VERSION").to_owned(),
-        remote_ticket: Mutex::new(None),
-        remote_shutdown_sender: Mutex::new(None),
-        remote_running: Mutex::new(false),
         agent: None.into(),
         agent_model: Mutex::new(None),
         login: None.into(),
@@ -833,169 +812,6 @@ fn get_port(port: Option<u32>) -> u32 {
     }
 }
 
-//TODO: handle the api responses correctly with correct msgs later..
-#[debug_handler]
-async fn share_remote_inference(State(state): State<Arc<AppState>>) -> Result<String, AppError> {
-    //TODO: Handle these network stuff in network module pleje
-
-    if *state
-        .remote_running
-        .lock()
-        .expect("Failed to get lock on remote_running")
-    {
-        return Err(AppError::AlreadyExists(
-            "Remote inference is already being shared".to_owned(),
-        ));
-    }
-
-    let user_db_conn = get_db_conn(&crate::core::storage::db::DBTYPE::COMMON)
-        .map_err(|e| AppError::InternalServerError(e.to_string()))?;
-    let user = get_current_user(&user_db_conn)
-        .map_err(|e| AppError::InternalServerError(e.to_string()))?;
-    let endpoint = create_endpoint(&user).await.map_err(|e| {
-        AppError::InternalServerError(format!("Failed to create the endpoint: {e}"))
-    })?;
-    endpoint.set_alpns(vec![ALPN.to_vec()]);
-    endpoint.online().await;
-    let addr = endpoint.addr();
-    let ticket = EndpointTicket::from(addr).to_string();
-    info!("Sharing remote inference, waiting for connections");
-    // ok we create the endpoint and ticket here, then pass the endpoint to share fn
-    let (sendx, recvx) = oneshot::channel();
-
-    //TODO: Need to handle the errors from the child processes
-    tokio::spawn(async move {
-        share(endpoint, recvx).await?;
-        Result::<()>::Ok(())
-    });
-
-    *state
-        .remote_ticket
-        .lock()
-        .expect("failed to get remote_ticket lock") = Some(ticket.clone());
-
-    *state
-        .remote_running
-        .lock()
-        .expect("failed to get remote_running lock") = true;
-
-    *state
-        .remote_shutdown_sender
-        .lock()
-        .expect("Failed to get remote shudown sender lock") = Some(sendx);
-
-    Ok(ticket.clone())
-}
-
-async fn unshare_remote_inference(
-    State(state): State<Arc<AppState>>,
-) -> Result<String, StatusCode> {
-    let mut remote_shutdown_sender = state
-        .remote_shutdown_sender
-        .lock()
-        .expect("Failed to get shutdown sender lock");
-    // nothing shared is fine, unsharing just leaves it that way
-    if let Some(sender) = remote_shutdown_sender.take() {
-        let _ = sender.send(true);
-    }
-    *state
-        .remote_running
-        .lock()
-        .expect("failed to get remote_running lock") = false;
-    *state
-        .remote_ticket
-        .lock()
-        .expect("failed to get remote_ticket lock") = None;
-    Ok(String::from("shutdown inference proxy"))
-}
-
-#[debug_handler]
-async fn show_remote_status(State(state): State<Arc<AppState>>) -> Result<String, StatusCode> {
-    let mut remote_ticket = state
-        .remote_ticket
-        .lock()
-        .expect("Failed to get shutdown sender lock");
-    let remote_ticket_str = remote_ticket.take();
-    *remote_ticket = remote_ticket_str.clone();
-    let is_running = *state
-        .remote_running
-        .lock()
-        .expect("lock fail remote_running");
-
-    Ok(serde_json::to_string(&RemoteStatus {
-        running: is_running,
-        ticket: remote_ticket_str,
-    })
-    .unwrap())
-}
-
-pub async fn share_remote_link() -> Result<String> {
-    let res = daemon_client()
-        .await?
-        .post(daemon_url("/remote-share"))
-        .header(CONTENT_TYPE, "application/json")
-        .send()
-        .await;
-    match res {
-        Err(err) => Err(anyhow!("Daemon remote share failed due to {:?}", err)),
-        Ok(response) => {
-            if let StatusCode::CONFLICT = response.status() {
-                println!("Remote inference is already shared. Use `tiles remote status`");
-                Ok(String::from(""))
-            } else {
-                let ticket = response.text().await?;
-                Ok(ticket)
-            }
-        }
-    }
-}
-
-pub async fn unshare_remote_link() -> Result<()> {
-    let res = daemon_client()
-        .await?
-        .post(daemon_url("/remote-unshare"))
-        .header(CONTENT_TYPE, "application/json")
-        .send()
-        .await;
-
-    match res {
-        Err(err) => Err(anyhow!("Daemon remote unshare failed due to {:?}", err)),
-        _ => Ok(()),
-    }
-}
-
-pub async fn remote_status() -> Result<String> {
-    let res = daemon_client()
-        .await?
-        .get(daemon_url("/remote-status"))
-        .send()
-        .await;
-
-    match res {
-        Err(err) => Err(anyhow!(
-            "Daemon remote share ticket failed due to {:?}",
-            err
-        )),
-        Ok(response) => {
-            let ticket = response.text().await?;
-            Ok(ticket)
-        }
-    }
-}
-
-async fn connect_remote_inference(
-    State(_state): State<Arc<AppState>>,
-    Query(params): Query<RemoteConnectParams>,
-) -> Result<(), StatusCode> {
-    tokio::spawn(async move {
-        let _ = network::connect(&params.ticket)
-            .await
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR);
-        Result::<()>::Ok(())
-    });
-    Ok(())
-}
-
 pub async fn connect_remote(ticket: &str) -> Result<()> {
     let res = daemon_client()
         .await?
@@ -1010,14 +826,6 @@ pub async fn connect_remote(ticket: &str) -> Result<()> {
         Ok(_response) => Ok(()),
     }
 }
-
-// async fn handle_timeout_error(err: BoxError) -> AppError {
-//     if err.is::<timeout::error::Elapsed>() {
-//         AppError::RequestTimeout
-//     } else {
-//         AppError::InternalServerError("Something unexpected happened".to_string())
-//     }
-// }
 
 #[cfg(test)]
 mod tests {
@@ -1101,12 +909,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn state_changing_root_routes_refuse_get() {
+    async fn state_changing_routes_refuse_get() {
         for path in [
             "/shutdown",
-            "/remote-share",
-            "/remote-unshare",
-            "/connect-remote",
+            "/v1/tilekit/net/inference/share",
+            "/v1/tilekit/net/inference/unshare",
+            "/v1/tilekit/net/inference/connect",
         ] {
             let (status, _) = call("GET", path, None).await;
             assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED, "{path}");

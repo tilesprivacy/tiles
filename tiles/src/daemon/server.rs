@@ -46,7 +46,7 @@ async fn stop_server() -> Result<impl IntoResponse, AppError> {
 /// Api handler for inference server health check
 ///
 /// `model` is the server's model state, null from older servers that don't report it
-async fn ping_server() -> Result<impl IntoResponse, AppError> {
+pub async fn ping_server() -> Result<impl IntoResponse, AppError> {
     let model = ping().map_err(to_app_error).await?;
 
     Ok(ApiResponse::success(

@@ -1,7 +1,7 @@
 //! The main module for networking
 
 pub mod ticket;
-use std::{collections::HashMap, str::FromStr, time::Duration};
+use std::{collections::HashMap, str::FromStr, sync::Arc, time::Duration};
 
 use anyhow::{Context, Result, anyhow};
 use axum::body::Bytes;
@@ -21,13 +21,9 @@ use iroh_mdns_address_lookup::{DiscoveryEvent, MdnsAddressLookup};
 use iroh_tickets::endpoint::EndpointTicket;
 use log::info;
 
-use tokio::{
-    io::{AsyncWriteExt, copy},
-    net::{TcpListener, TcpStream},
-    sync::{
-        mpsc::{self, Sender},
-        oneshot::{self, Receiver as oneshotReceiver},
-    },
+use tokio::sync::{
+    mpsc::{self, Sender},
+    oneshot::{self},
 };
 use uuid::Uuid;
 
@@ -42,7 +38,7 @@ use crate::{
             },
         },
         chats::{SyncOp, create_db_channel, get_last_row_counter},
-        network::ticket::EndpointUserData,
+        network::{self, inference::RemoteInference, ticket::EndpointUserData},
         storage::db::{DBTYPE, get_db_conn},
     },
     daemon::net::{API_TIMEOUT, NetworkApiEvent},
@@ -57,16 +53,16 @@ use crate::{
 use owo_colors::OwoColorize;
 use sha2::{Digest, Sha256};
 
+pub mod inference;
 // 50 mb
 const MAX_DOWNLOADED_BYTES: usize = 50 * 1024 * 1024;
 const MAX_MESSAGE_AGE_MILLI_SECS: u64 = 5 * 60 * 1000;
 const MAX_REPLAY_CACHE_ENTRIES: usize = 10_000;
 
-const ALPN: &[u8] = b"remote-link/v1";
-
 // Used as the `info_str` for the hpke encryption
 const HPKE_SYNC_DOMAIN_SEPARATION: &str = "sync-hpke/v1";
 // const DEVICE_LINK_LOCAL_TOPIC: &str = "com.tilesprivacy.tiles.link";
+
 #[derive(serde::Serialize, serde::Deserialize, Debug)]
 struct NetworkMessage {
     from_did: String,
@@ -617,6 +613,7 @@ pub async fn start_network(
     user: crate::core::account::local::User,
     endpoint: Endpoint,
     caller_resp_sender: tokio::sync::mpsc::Sender<NetworkApiEvent>,
+    remote_inference: Arc<RemoteInference>,
 ) -> Result<()> {
     let did = if cfg!(debug_assertions) {
         let pub_key = endpoint.id();
@@ -630,7 +627,8 @@ pub async fn start_network(
 
     let network_topic = format!("tiles:{}", did);
     let network_topic_id = create_topic_id(&network_topic);
-    let (gossip, router_recv, store) = create_tiles_gossip_endpoint(&endpoint).await?;
+    let (gossip, router_recv, store) =
+        create_tiles_gossip_endpoint(&endpoint, remote_inference).await?;
     let (gossip_network_sender, gossip_network_receiver) =
         gossip.subscribe(network_topic_id, vec![]).await?.split();
 
@@ -909,6 +907,7 @@ pub async fn sync(
 /// Router with gossip and blob protocol
 pub(crate) async fn create_tiles_gossip_endpoint(
     endpoint: &Endpoint,
+    remote_inference: Arc<RemoteInference>,
 ) -> Result<(Gossip, Router, MemStore)> {
     let gossip = Gossip::builder().spawn(endpoint.clone());
     let store = MemStore::new();
@@ -916,9 +915,28 @@ pub(crate) async fn create_tiles_gossip_endpoint(
     let recv_router = Router::builder(endpoint.clone())
         .accept(iroh_gossip::ALPN, gossip.clone())
         .accept(iroh_blobs::ALPN, blobs.clone())
+        .accept(network::inference::ALPN, remote_inference)
         .spawn();
 
     Ok((gossip, recv_router, store))
+}
+
+// Full alpns used for starting a network
+pub fn get_full_alpns() -> Vec<Vec<u8>> {
+    vec![
+        iroh_gossip::ALPN.to_vec(),
+        iroh_blobs::ALPN.to_vec(),
+        network::inference::ALPN.to_vec(),
+    ]
+}
+
+pub fn get_unshare_alpns() -> Vec<Vec<u8>> {
+    vec![iroh_gossip::ALPN.to_vec(), iroh_blobs::ALPN.to_vec()]
+}
+pub fn create_endpoint_ticket(endpoint: Endpoint) -> String {
+    let addr = endpoint.addr();
+    info!("Endpoint addr:\n{:?}", addr);
+    EndpointTicket::from(addr).to_string()
 }
 
 fn create_topic_id(topic_name: &str) -> TopicId {
@@ -1342,187 +1360,10 @@ async fn on_sync_send_delta_info(
     Ok(GossipLoopCode::Continue)
 }
 
-pub async fn share(endpoint: Endpoint, mut recvx: oneshotReceiver<bool>) -> Result<()> {
-    loop {
-        tokio::select! {
-                        _ = &mut recvx => {
-                                info!("stopping the proxy, exiting");
-                                endpoint.close().await;
-                                break;
-                        }
-                        incoming = endpoint.accept() => {
-                            let Some(incoming) = incoming else {
-                                break;
-                            };
-                            let connection = incoming.await.map_err(|e| {
-                                log::error!(
-                                    "<remote_infy::host>::Error on connection incoming due to {:?}",e);
-                                    e
-                                })?;
-
-                            tokio::spawn(async move {
-                                loop {
-                                    let (mut iroh_send, mut iroh_recv) = match connection.accept_bi().await {
-                                        Ok(streams) => streams,
-                                        Err(e) => {
-                                            log::error!("<remote_infy::host> connection closed due to {:?}", e);
-                                            break;
-                                        }
-                                    };
-
-                                    tokio::spawn(async move {
-                                        let mut local_tcp = TcpStream::connect("127.0.0.1:6969".to_string())
-                                            .await
-                                            .expect("Failed to connect to local service");
-
-                                        let (mut local_read, mut local_write) = local_tcp.split();
-                                        let local_to_remote = async {
-                                            copy(&mut local_read, &mut iroh_send).await.map_err(|e| {
-                                                log::error!(
-                                                    "<remote_infy::host> failed forwarding local response to peer: {:?}",
-                                                    e
-                                                );
-                                                e
-                                            })?;
-                                            iroh_send.finish().map_err(|e| {
-                                                log::error!(
-                                                    "<remote_infy::host> failed finishing response stream: {:?}",
-                                                    e
-                                                );
-                                                e
-                                            })?;
-                                            Result::<()>::Ok(())
-                                        };
-                                        let remote_to_local = async {
-                                            copy(&mut iroh_recv, &mut local_write).await.map_err(|e| {
-                                                log::error!("<remote_infy::host> failed forwarding peer request to local server: {:?}", e);
-                                                e
-                                            })?;
-                                            local_write.shutdown().await.map_err(|e| {
-                                                log::error!("<remote_infy::host> failed shutting down local server write half: {:?}", e);
-                                                e
-                                            })?;
-                                            Result::<()>::Ok(())
-                                        };
-
-                                        tokio::pin!(local_to_remote);
-                                        tokio::pin!(remote_to_local);
-
-                                        tokio::select! {
-                                            result = &mut local_to_remote => {
-                                                match result {
-                                                    Ok(_) => (),
-                                                    Err(e) => log::error!("<remote_infy::host> proxy failed: {:?}", e),
-                                                }
-                                            }
-                                            result = &mut remote_to_local => {
-                                                match result {
-                                                    Ok(_) => {
-                                                        match local_to_remote.await {
-                                                            Ok(_) => (),
-                                                            Err(e) => log::error!("<remote_infy::host> proxy failed: {:?}", e),
-                                                        }
-                                                    }
-                                                    Err(e) => log::error!("<remote_infy::host> proxy failed: {:?}", e),
-                                                }
-                                            }
-                                        }
-                                    });
-                                }
-                            });
-
-                        }
-        }
-    }
-    info!("Endpoint closed, exiting");
-    Ok(())
-}
-
-pub async fn connect(ticket: &str) -> Result<()> {
-    let ticket: EndpointTicket = ticket.parse()?;
-    let host_addr: EndpointAddr = ticket.into();
-
-    let endpoint = Endpoint::bind(presets::N0).await?;
-
-    let local_listener = TcpListener::bind("127.0.0.1:9271").await?;
-    println!("Connected to remote inference");
-
-    loop {
-        let (mut local_tcp, _) = local_listener.accept().await.map_err(|e| {
-            log::error!(
-                "<reminf::peer>::Error on local listener accept due to {:?}",
-                e
-            );
-            e
-        })?;
-        let endpoint = endpoint.clone();
-        let host_addr = host_addr.clone();
-
-        tokio::spawn(async move {
-            let connection = endpoint.connect(host_addr, ALPN).await.unwrap();
-            let (mut iroh_send, mut iroh_recv) = connection.open_bi().await.unwrap();
-            let (mut local_read, mut local_write) = local_tcp.split();
-            let local_to_remote = async {
-                copy(&mut local_read, &mut iroh_send).await.map_err(|e| {
-                    log::error!(
-                        "<reminf::peer> failed forwarding local request to peer: {:?}",
-                        e
-                    );
-                    e
-                })?;
-                iroh_send.finish().map_err(|e| {
-                    log::error!("<reminf::peer> failed finishing request stream: {:?}", e);
-                    e
-                })?;
-                Result::<()>::Ok(())
-            };
-            let remote_to_local = async {
-                copy(&mut iroh_recv, &mut local_write).await.map_err(|e| {
-                    log::error!(
-                        "<reminf::peer> failed forwarding peer response to local client: {:?}",
-                        e
-                    );
-                    e
-                })?;
-                local_write.shutdown().await.map_err(|e| {
-                    log::error!(
-                        "<reminf::peer> failed shutting down local client write half: {:?}",
-                        e
-                    );
-                    e
-                })?;
-                Result::<()>::Ok(())
-            };
-
-            tokio::pin!(local_to_remote);
-            tokio::pin!(remote_to_local);
-
-            tokio::select! {
-                result = &mut remote_to_local => {
-                    match result {
-                        Ok(_) => (),
-                        Err(e) => log::error!("<reminf::peer> proxy failed: {:?}", e),
-                    }
-                }
-                result = &mut local_to_remote => {
-                    match result {
-                        Ok(_) => {
-                            match remote_to_local.await {
-                                Ok(_) => (),
-                                Err(e) => log::error!("<reminf::peer> proxy failed: {:?}", e),
-                            }
-                        }
-                        Err(e) => log::error!("<reminf::peer> proxy failed: {:?}", e),
-                    }
-                }
-            }
-        });
-    }
-}
-
 #[cfg(test)]
 mod tests {
 
+    use std::sync::Arc;
     use std::time::Duration;
 
     use futures_util::StreamExt;
@@ -1533,6 +1374,7 @@ mod tests {
     use iroh_gossip::{Gossip, TopicId, api::Event};
     use tokio::sync::mpsc;
 
+    use crate::core::network::inference::RemoteInference;
     use crate::core::{
         chats::SyncOp,
         network::{
@@ -1751,12 +1593,13 @@ mod tests {
             .unwrap()
             .add(address_lookup);
 
+        let inference = Arc::new(RemoteInference::new());
         let (_provider_gossip, provider_router, provider_store) =
-            super::create_tiles_gossip_endpoint(&provider_endpoint)
+            super::create_tiles_gossip_endpoint(&provider_endpoint, inference.clone())
                 .await
                 .unwrap();
         let (_downloader_gossip, downloader_router, downloader_store) =
-            super::create_tiles_gossip_endpoint(&downloader_endpoint)
+            super::create_tiles_gossip_endpoint(&downloader_endpoint, inference.clone())
                 .await
                 .unwrap();
 

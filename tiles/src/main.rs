@@ -12,9 +12,11 @@ use tiles::{
     daemon::{
         authz::{create_link_cli, join_request_cli, list_linked_devices_cli, revoke_peers_cli},
         daemon_api, get_or_set_daemon_port,
-        net::{fetch_network_status_cli, start_network_cli, stop_network_cli, sync_with_peer_cli},
-        remote_status, share_remote_link, start_cmd, start_server, status_cmd, stop_cmd,
-        unshare_remote_link, web,
+        net::{
+            fetch_network_status_cli, get_remote_inference_status_cli, share_remote_inference_cli,
+            start_network_cli, stop_network_cli, sync_with_peer_cli, unshare_remote_inference_cli,
+        },
+        start_cmd, start_server, status_cmd, stop_cmd, web,
     },
     repl::{self, RunArgs},
     utils::{
@@ -695,14 +697,13 @@ pub async fn main() -> Result<(), Box<dyn Error>> {
         }
         Some(Commands::Sync(SyncCommands::Remote(remote_args))) => match remote_args.command {
             RemoteCommands::Share => {
-                println!("{}", share_remote_link().await?);
-                println!("\nUse `tiles run --remote <ticket>` on the other peer");
+                share_remote_inference_cli().await?;
             }
             RemoteCommands::Unshare => {
-                unshare_remote_link().await?;
+                unshare_remote_inference_cli().await?;
             }
             RemoteCommands::Status => {
-                println!("{}", remote_status().await?);
+                get_remote_inference_status_cli().await?;
             }
         },
         Some(Commands::Accounts(AccountCommandsGroup::At(at_args))) => match at_args.command {
