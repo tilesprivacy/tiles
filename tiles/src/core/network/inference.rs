@@ -24,7 +24,9 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::{
-    core::account::get_did_from_public_key, daemon::atproto::event, utils::config::PY_PORT,
+    core::account::get_did_from_public_key,
+    daemon::atproto::event,
+    utils::config::{PY_PORT, REMOTE_BOUND_PORT},
 };
 
 pub const ALPN: &[u8] = b"remote-inference/v2";
@@ -51,7 +53,6 @@ impl Default for RemoteInference {
         Self::new()
     }
 }
-const TCP_PROXY_PORT: u32 = 9271;
 
 impl ProtocolHandler for RemoteInference {
     async fn on_accepting(
@@ -169,7 +170,7 @@ pub async fn connect(
         }
     };
 
-    let addr = format!("127.0.0.1:{}", TCP_PROXY_PORT);
+    let addr = format!("127.0.0.1:{}", REMOTE_BOUND_PORT);
 
     // Open a TCP connection locally
     let local_tcp_listener = match TcpListener::bind(addr).await {
