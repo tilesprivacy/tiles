@@ -1,0 +1,29 @@
+info:
+  name: set-data-path
+  type: http
+  seq: 2
+
+http:
+  method: POST
+  url: "{{tilekit_base_url}}/config/data/set-path"
+  body:
+    type: json
+    data: |-
+      {
+        "path": "/path/to/tiles-data"
+      }
+  auth: inherit
+
+settings:
+  encodeUrl: true
+  timeout: 0
+  followRedirects: true
+  maxRedirects: 5
+  forwardAuthorizationHeader: false
+
+docs:
+  content: |-
+    Sets the user data directory (`[data] path` in `config.toml`).
+
+    400 when `path` is empty or does not exist.
+  type: text/markdown

@@ -5,21 +5,18 @@ use std::io;
 use anyhow::{Context, Result, anyhow};
 use owo_colors::OwoColorize;
 use tiles::core::account::local::{
-    RootUser, create_root_account, get_root_user_details, save_root_account, set_nickname,
+    RootUser, create_root_account, get_root_user_details, save_root_account,
 };
 use tiles::core::server::ping;
 use tiles::daemon::{ping as ping_daemon, stop_cmd};
 use tiles::utils::config::{
-    ConfigProvider, DefaultProvider, InferenceConfig, get_inference_config, get_or_create_config,
-    set_user_data_path, update_inference_config,
+    ConfigProvider, DefaultProvider, get_or_create_config, set_user_data_path,
 };
 use tiles::utils::installer::{UpdateInfo, get_update_info, try_update};
 use tiles::utils::uninstaller;
 use tiles::{core::health, repl::RunArgs};
 
 use toml::Table;
-
-use crate::{AccountArgs, AccountCommands};
 
 const FTUE_VERSION_TITLE: &str = "Tiles";
 const PRODUCT_DESCRIPTION: &str = "A local-first, collaborative AI assistant that works for you. Built with open models and decentralized protocols";
@@ -235,17 +232,6 @@ pub async fn try_app_update() -> Result<()> {
     Ok(())
 }
 
-pub fn set_data(path: &str) {
-    match set_user_data_path(path) {
-        Ok(msg) => {
-            println!("{}", msg.green());
-        }
-        Err(err) => {
-            let error_msg = format!("Error setting memory path due to {:?}", err);
-            println!("{}", error_msg.red());
-        }
-    }
-}
 pub async fn check_health() -> Result<()> {
     health::check_health().await
 }
@@ -264,77 +250,6 @@ pub async fn uninstall_tiles(all: bool) -> Result<()> {
     }
 
     uninstaller::uninstall(all)
-}
-
-#[allow(clippy::field_reassign_with_default)]
-pub fn set_inference_config_to_daemon(is_background: bool) -> Result<()> {
-    let new_inference = if let Some(mut inference_config) = get_inference_config()? {
-        inference_config.daemon = is_background;
-        inference_config
-    } else {
-        let mut inference_config = InferenceConfig::default();
-        inference_config.daemon = is_background;
-        inference_config
-    };
-
-    update_inference_config(new_inference)
-}
-/// Runs the account command with the args being passed.
-pub async fn run_account_commands(account_args: AccountArgs) -> Result<()> {
-    let config = get_or_create_config(DefaultProvider)?;
-    let root_user_details = get_root_user_details(&config)?;
-    match account_args.command {
-        Some(AccountCommands::Create { nickname }) => {
-            if !root_user_details.id.is_empty() {
-                println!("Local Identity exists with id: {}", root_user_details.id)
-            } else {
-                let root_user_config =
-                    RootUser::new(&create_root_account(&config, nickname).await?)?;
-
-                save_root_account(config, &root_user_config.to_table())?;
-                println!(
-                    "{}",
-                    format_args!(
-                        "Local Identity has been created with id: {}",
-                        root_user_config.id
-                    )
-                )
-            }
-        }
-        Some(AccountCommands::SetNickname { nickname }) => {
-            if root_user_details.id.is_empty() {
-                println!("{}", get_account_not_created_msg());
-            } else {
-                match set_nickname(&config, &nickname) {
-                    Ok(root_user_config) => {
-                        let id = root_user_config.get("id").unwrap().as_str().unwrap();
-                        let nickname = root_user_config.get("nickname").unwrap().as_str().unwrap();
-                        save_root_account(config, &root_user_config)?;
-                        println!("Nickname {} has been set for ID: {}", nickname, id)
-                    }
-                    Err(err) => {
-                        println!("Failed to set nickname due to {}", err)
-                    }
-                }
-            }
-        }
-        _ => {
-            if root_user_details.id.is_empty() {
-                println!("{}", get_account_not_created_msg());
-            } else {
-                println!("{}", root_user_details);
-            }
-        }
-    }
-
-    Ok(())
-}
-
-fn get_account_not_created_msg() -> String {
-    format!(
-        "Local Identity not created yet, use {}",
-        "tiles account create".yellow()
-    )
 }
 
 #[cfg(test)]

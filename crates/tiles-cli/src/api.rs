@@ -118,6 +118,54 @@ struct ServerStateResponse {
     state: ServerState,
 }
 
+/// A linked peer device returned by the daemon
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub(crate) struct PeerDevice {
+    pub user_id: String,
+    pub username: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct CreatedToken {
+    token: String,
+}
+
+#[derive(Deserialize)]
+struct SimpleMessage {
+    message: String,
+}
+
+#[derive(Deserialize)]
+struct NetworkStatus {
+    is_network_running: bool,
+}
+
+/// Local root account stored by the daemon
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct LocalAccount {
+    pub id: String,
+    pub nickname: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum CreateAccountOutcome {
+    Created(LocalAccount),
+    AlreadyExists(String),
+}
+
+/// check if daemon's web UI is serving or its port was already taken
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub(crate) enum WebUiState {
+    Serving { url: String },
+    PortInUse { reason: String },
+}
+
+#[derive(Deserialize)]
+struct InferenceDaemonResponse {
+    daemon: bool,
+}
+
 impl DaemonApi {
     /// `address` is where the daemon listens, like `http://127.0.0.1:1729`
     pub fn new(client: Client, address: String) -> Self {
@@ -273,6 +321,204 @@ impl DaemonApi {
             .context("Could not reach the Tiles daemon")?;
         let response: ServerStateResponse = response_data(res).await?;
         Ok(response.state)
+    }
+
+    pub(crate) async fn create_link_token(&self, aud_did: &str) -> Result<String> {
+        let res = self
+            .post_json(
+                "/v1/tilekit/authz/create-token",
+                &json!({
+                    "aud_did": aud_did,
+                    "capability": { "type": "all" },
+                    "aud_nickname": Value::Null,
+                }),
+            )
+            .send()
+            .await
+            .context("Could not reach the Tiles daemon")?;
+        let created: CreatedToken = response_data(res).await?;
+        Ok(created.token)
+    }
+
+    pub(crate) async fn add_link_token(
+        &self,
+        delegated_token: &str,
+        issuer_nickname: Option<&str>,
+    ) -> Result<()> {
+        let res = self
+            .post_json(
+                "/v1/tilekit/authz/add-token",
+                &json!({
+                    "delegated_token": delegated_token,
+                    "issuer_nickname": issuer_nickname,
+                }),
+            )
+            .send()
+            .await
+            .context("Could not reach the Tiles daemon")?;
+        let _: Value = response_data(res).await?;
+        Ok(())
+    }
+
+    pub(crate) async fn link_device(&self, token: &str) -> Result<String> {
+        let res = self
+            .post_json("/v1/tilekit/net/link-device", &json!({ "token": token }))
+            .send()
+            .await
+            .context("Could not reach the Tiles daemon")?;
+        let response: SimpleMessage = response_data(res).await?;
+        Ok(response.message)
+    }
+
+    pub(crate) async fn list_linked_devices(&self) -> Result<Vec<PeerDevice>> {
+        let res = self
+            .post_empty("/v1/tilekit/peers/list-linked-devices")
+            .send()
+            .await
+            .context("Could not reach the Tiles daemon")?;
+        response_data(res).await
+    }
+
+    pub(crate) async fn revoke_peer(&self, peer_did: &str) -> Result<String> {
+        let res = self
+            .post_json("/v1/tilekit/peers/revoke", &json!({ "peer_did": peer_did }))
+            .send()
+            .await
+            .context("Could not reach the Tiles daemon")?;
+        let response: SimpleMessage = response_data(res).await?;
+        Ok(response.message)
+    }
+
+    pub(crate) async fn start_network(&self) -> Result<String> {
+        let res = self
+            .post_empty("/v1/tilekit/net/start-network")
+            .send()
+            .await
+            .context("Could not reach the Tiles daemon")?;
+        let response: SimpleMessage = response_data(res).await?;
+        Ok(response.message)
+    }
+
+    pub(crate) async fn stop_network(&self) -> Result<String> {
+        let res = self
+            .post_empty("/v1/tilekit/net/stop-network")
+            .send()
+            .await
+            .context("Could not reach the Tiles daemon")?;
+        let response: SimpleMessage = response_data(res).await?;
+        Ok(response.message)
+    }
+
+    pub(crate) async fn fetch_network_status(&self) -> Result<bool> {
+        let res = self
+            .post_empty("/v1/tilekit/net/status")
+            .send()
+            .await
+            .context("Could not reach the Tiles daemon")?;
+        let response: NetworkStatus = response_data(res).await?;
+        Ok(response.is_network_running)
+    }
+
+    pub(crate) async fn sync_with_device(&self, handle: &str) -> Result<String> {
+        let res = self
+            .post_json(
+                "/v1/tilekit/net/sync-with-device",
+                &json!({ "handle": handle }),
+            )
+            .send()
+            .await
+            .context("Could not reach the Tiles daemon")?;
+        let response: SimpleMessage = response_data(res).await?;
+        Ok(response.message)
+    }
+
+    /// `None` when no local account has been created yet
+    pub(crate) async fn fetch_local_account(&self) -> Result<Option<LocalAccount>> {
+        let res = self
+            .client
+            .get(format!("{}/v1/tilekit/account/status", self.address))
+            .send()
+            .await
+            .context("Could not reach the Tiles daemon")?;
+        if res.status() == StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        response_data(res).await.map(Some)
+    }
+
+    pub(crate) async fn create_local_account(
+        &self,
+        nickname: Option<&str>,
+    ) -> Result<CreateAccountOutcome> {
+        let res = self
+            .post_json(
+                "/v1/tilekit/account/create",
+                &json!({ "nickname": nickname }),
+            )
+            .send()
+            .await
+            .context("Could not reach the Tiles daemon")?;
+        if res.status() == StatusCode::CONFLICT {
+            let body: Value = res
+                .json()
+                .await
+                .context("The Tiles daemon didn't answer in JSON")?;
+            let reason = body["reason"]
+                .as_str()
+                .unwrap_or("Local Identity already exists")
+                .to_owned();
+            return Ok(CreateAccountOutcome::AlreadyExists(reason));
+        }
+        response_data(res).await.map(CreateAccountOutcome::Created)
+    }
+
+    /// `None` when no local account has been created yet
+    pub(crate) async fn set_local_account_nickname(
+        &self,
+        nickname: &str,
+    ) -> Result<Option<LocalAccount>> {
+        let res = self
+            .post_json(
+                "/v1/tilekit/account/set-nickname",
+                &json!({ "nickname": nickname }),
+            )
+            .send()
+            .await
+            .context("Could not reach the Tiles daemon")?;
+        if res.status() == StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        response_data(res).await.map(Some)
+    }
+
+    pub(crate) async fn fetch_web_ui_state(&self) -> Result<WebUiState> {
+        let res = self
+            .client
+            .get(format!("{}/v1/tilekit/ui", self.address))
+            .send()
+            .await
+            .context("Could not reach the Tiles daemon")?;
+        response_data(res).await
+    }
+
+    pub(crate) async fn set_inference_daemon(&self, daemon: bool) -> Result<bool> {
+        let res = self
+            .post_json("/v1/tilekit/config/inference", &json!({ "daemon": daemon }))
+            .send()
+            .await
+            .context("Could not reach the Tiles daemon")?;
+        let response: InferenceDaemonResponse = response_data(res).await?;
+        Ok(response.daemon)
+    }
+
+    pub(crate) async fn set_data_path(&self, path: &str) -> Result<String> {
+        let res = self
+            .post_json("/v1/tilekit/config/data/set-path", &json!({ "path": path }))
+            .send()
+            .await
+            .context("Could not reach the Tiles daemon")?;
+        let response: SimpleMessage = response_data(res).await?;
+        Ok(response.message)
     }
 
     pub(crate) fn post_json(&self, path: &str, body: &Value) -> RequestBuilder {
@@ -730,5 +976,327 @@ mod tests {
         .await;
         let err = api_for(&port_in_use).start_server().await.unwrap_err();
         assert_eq!(err.to_string(), "Port 6969 is in use by another process");
+    }
+
+    #[tokio::test]
+    async fn link_and_peer_routes_send_expected_bodies_and_read_answers() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/tilekit/authz/create-token"))
+            .and(body_json(json!({
+                "aud_did": "did:key:peer",
+                "capability": { "type": "all" },
+                "aud_nickname": null
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "status": "success",
+                "data": { "token": "delegated-token", "cid": "bafy-token" }
+            })))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("POST"))
+            .and(path("/v1/tilekit/authz/add-token"))
+            .and(body_json(json!({
+                "delegated_token": "delegated-token",
+                "issuer_nickname": "laptop"
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "status": "success",
+                "data": { "token": "delegated-token" }
+            })))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("POST"))
+            .and(path("/v1/tilekit/net/link-device"))
+            .and(body_json(json!({ "token": "delegated-token" })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "status": "success",
+                "data": { "message": "Device linked" }
+            })))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("POST"))
+            .and(path("/v1/tilekit/peers/list-linked-devices"))
+            .and(header("content-type", "application/json"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "status": "success",
+                "data": [{
+                    "id": "u1",
+                    "user_id": "did:key:peer",
+                    "username": "laptop",
+                    "account_type": "PEER"
+                }]
+            })))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("POST"))
+            .and(path("/v1/tilekit/peers/revoke"))
+            .and(body_json(json!({ "peer_did": "did:key:peer" })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "status": "success",
+                "data": { "message": "Successfully revoked" }
+            })))
+            .mount(&server)
+            .await;
+
+        let api = api_for(&server);
+        assert_eq!(
+            api.create_link_token("did:key:peer").await.unwrap(),
+            "delegated-token"
+        );
+        api.add_link_token("delegated-token", Some("laptop"))
+            .await
+            .unwrap();
+        assert_eq!(
+            api.link_device("delegated-token").await.unwrap(),
+            "Device linked"
+        );
+        assert_eq!(
+            api.list_linked_devices().await.unwrap(),
+            vec![PeerDevice {
+                user_id: "did:key:peer".to_owned(),
+                username: Some("laptop".to_owned()),
+            }]
+        );
+        assert_eq!(
+            api.revoke_peer("did:key:peer").await.unwrap(),
+            "Successfully revoked"
+        );
+    }
+
+    #[tokio::test]
+    async fn network_and_sync_routes_send_expected_requests_and_read_answers() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/tilekit/net/start-network"))
+            .and(header("content-type", "application/json"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "status": "success",
+                "data": { "message": "Started Tiles Network successfully" }
+            })))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("POST"))
+            .and(path("/v1/tilekit/net/stop-network"))
+            .and(header("content-type", "application/json"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "status": "success",
+                "data": { "message": "Stopped Tiles Network" }
+            })))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("POST"))
+            .and(path("/v1/tilekit/net/status"))
+            .and(header("content-type", "application/json"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "status": "success",
+                "data": { "is_network_running": true }
+            })))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("POST"))
+            .and(path("/v1/tilekit/net/sync-with-device"))
+            .and(body_json(json!({ "handle": "laptop" })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "status": "success",
+                "data": { "message": "Sync completed" }
+            })))
+            .mount(&server)
+            .await;
+
+        let api = api_for(&server);
+        assert_eq!(
+            api.start_network().await.unwrap(),
+            "Started Tiles Network successfully"
+        );
+        assert_eq!(api.stop_network().await.unwrap(), "Stopped Tiles Network");
+        assert!(api.fetch_network_status().await.unwrap());
+        assert_eq!(
+            api.sync_with_device("laptop").await.unwrap(),
+            "Sync completed"
+        );
+    }
+
+    #[tokio::test]
+    async fn local_account_status_create_and_set_nickname_work() {
+        let account_json = json!({ "id": "did:key:root", "nickname": "alice" });
+        let status_server = daemon_answering(
+            "GET",
+            "/v1/tilekit/account/status",
+            200,
+            json!({ "status": "success", "data": account_json }),
+        )
+        .await;
+        assert_eq!(
+            api_for(&status_server).fetch_local_account().await.unwrap(),
+            Some(LocalAccount {
+                id: "did:key:root".to_owned(),
+                nickname: "alice".to_owned(),
+            })
+        );
+
+        let missing_server = daemon_answering(
+            "GET",
+            "/v1/tilekit/account/status",
+            404,
+            json!({ "status": "failed", "reason": "Not local account found, please create one" }),
+        )
+        .await;
+        assert_eq!(
+            api_for(&missing_server)
+                .fetch_local_account()
+                .await
+                .unwrap(),
+            None
+        );
+
+        let create_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/tilekit/account/create"))
+            .and(body_json(json!({ "nickname": "alice" })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "status": "success",
+                "data": { "id": "did:key:root", "nickname": "alice" }
+            })))
+            .mount(&create_server)
+            .await;
+        assert_eq!(
+            api_for(&create_server)
+                .create_local_account(Some("alice"))
+                .await
+                .unwrap(),
+            CreateAccountOutcome::Created(LocalAccount {
+                id: "did:key:root".to_owned(),
+                nickname: "alice".to_owned(),
+            })
+        );
+
+        let conflict_server = daemon_answering(
+            "POST",
+            "/v1/tilekit/account/create",
+            409,
+            json!({ "status": "failed", "reason": "Local Identity exists with id: did:key:root" }),
+        )
+        .await;
+        assert_eq!(
+            api_for(&conflict_server)
+                .create_local_account(None)
+                .await
+                .unwrap(),
+            CreateAccountOutcome::AlreadyExists(
+                "Local Identity exists with id: did:key:root".to_owned()
+            )
+        );
+
+        let nick_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/tilekit/account/set-nickname"))
+            .and(body_json(json!({ "nickname": "bob" })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "status": "success",
+                "data": { "id": "did:key:root", "nickname": "bob" }
+            })))
+            .mount(&nick_server)
+            .await;
+        assert_eq!(
+            api_for(&nick_server)
+                .set_local_account_nickname("bob")
+                .await
+                .unwrap(),
+            Some(LocalAccount {
+                id: "did:key:root".to_owned(),
+                nickname: "bob".to_owned(),
+            })
+        );
+
+        let missing_nick = daemon_answering(
+            "POST",
+            "/v1/tilekit/account/set-nickname",
+            404,
+            json!({ "status": "failed", "reason": "Not local account found, please create one" }),
+        )
+        .await;
+        assert_eq!(
+            api_for(&missing_nick)
+                .set_local_account_nickname("bob")
+                .await
+                .unwrap(),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn web_ui_inference_daemon_and_data_path_routes_work() {
+        let serving = daemon_answering(
+            "GET",
+            "/v1/tilekit/ui",
+            200,
+            json!({
+                "status": "success",
+                "data": { "state": "serving", "url": "http://127.0.0.1:1730" }
+            }),
+        )
+        .await;
+        assert_eq!(
+            api_for(&serving).fetch_web_ui_state().await.unwrap(),
+            WebUiState::Serving {
+                url: "http://127.0.0.1:1730".to_owned(),
+            }
+        );
+
+        let busy = daemon_answering(
+            "GET",
+            "/v1/tilekit/ui",
+            200,
+            json!({
+                "status": "success",
+                "data": { "state": "port_in_use", "reason": "Port 1730 is in use" }
+            }),
+        )
+        .await;
+        assert_eq!(
+            api_for(&busy).fetch_web_ui_state().await.unwrap(),
+            WebUiState::PortInUse {
+                reason: "Port 1730 is in use".to_owned(),
+            }
+        );
+
+        let config_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/tilekit/config/inference"))
+            .and(body_json(json!({ "daemon": true })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "status": "success",
+                "data": { "daemon": true }
+            })))
+            .mount(&config_server)
+            .await;
+
+        Mock::given(method("POST"))
+            .and(path("/v1/tilekit/config/data/set-path"))
+            .and(body_json(json!({ "path": "/tmp/tiles-data" })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "status": "success",
+                "data": {
+                    "path": "/tmp/tiles-data",
+                    "message": "Memory path set successfully at /tmp/tiles-data"
+                }
+            })))
+            .mount(&config_server)
+            .await;
+
+        let api = api_for(&config_server);
+        assert!(api.set_inference_daemon(true).await.unwrap());
+        assert_eq!(
+            api.set_data_path("/tmp/tiles-data").await.unwrap(),
+            "Memory path set successfully at /tmp/tiles-data"
+        );
     }
 }

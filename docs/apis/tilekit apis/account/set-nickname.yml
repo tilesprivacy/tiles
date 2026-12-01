@@ -1,0 +1,29 @@
+info:
+  name: set-nickname
+  type: http
+  seq: 3
+
+http:
+  method: POST
+  url: "{{tilekit_base_url}}/account/set-nickname"
+  body:
+    type: json
+    data: |-
+      {
+        "nickname": "alice"
+      }
+  auth: inherit
+
+settings:
+  encodeUrl: true
+  timeout: 0
+  followRedirects: true
+  maxRedirects: 5
+  forwardAuthorizationHeader: false
+
+docs:
+  content: |-
+    Updates the local root account's nickname in `config.toml` and syncs it to the local users table.
+
+    400 when `nickname` is empty or whitespace. 404 when no local account exists yet.
+  type: text/markdown

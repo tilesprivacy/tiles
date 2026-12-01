@@ -30,7 +30,6 @@ use iroh::Endpoint;
 use iroh_blobs::store::mem::MemStore;
 use iroh_gossip::Gossip;
 use serde::{Deserialize, Serialize};
-use serde_json::json;
 use tiles_cli::take_events;
 use tokio::sync::mpsc::{self, Sender};
 use tokio_rusqlite::rusqlite::Connection;
@@ -592,99 +591,11 @@ fn get_did_from_device_handle(handle: String, common_db_conn: &Connection) -> Re
     }
 }
 
-/////////////  CLI command functions
-
-pub async fn start_network_cli() -> Result<()> {
-    let res = daemon_client()
-        .await?
-        .post(daemon_url("/v1/tilekit/net/start-network"))
-        .header("content-type", "application/json")
-        .send()
-        .await
-        .context("Could not reach the Tiles daemon")?;
-    if res.status().is_success() {
-        let resp_struct = res.json::<ApiResponse<SimpleResponse>>().await?;
-        println!("{}", resp_struct.data.message);
-    } else {
-        eprintln!(
-            "Failed to start the tiles network  {}",
-            res.text()
-                .await
-                .unwrap_or_else(|_| "Couldn't read the body".to_string())
-        )
+/// Starts the P2P network directly when the daemon boots
+pub(crate) async fn start_network_on_boot(state: Arc<AppState>) {
+    if let Err(err) = start_network(State(state)).await {
+        log::warn!("Could not start Tiles network on boot: {err:?}");
     }
-
-    Ok(())
-}
-
-pub async fn stop_network_cli() -> Result<()> {
-    let res = daemon_client()
-        .await?
-        .post(daemon_url("/v1/tilekit/net/stop-network"))
-        .header("content-type", "application/json")
-        .send()
-        .await
-        .context("Could not reach the Tiles daemon")?;
-
-    if res.status().is_success() {
-        let resp_struct = res.json::<ApiResponse<SimpleResponse>>().await?;
-        println!("{}", resp_struct.data.message);
-    } else {
-        eprintln!(
-            "Stopping Tiles network failed due to {:?}",
-            res.text()
-                .await
-                .unwrap_or_else(|_| "Couldn't read the body".to_string())
-        )
-    }
-
-    Ok(())
-}
-
-pub async fn fetch_network_status_cli() -> Result<()> {
-    let res = daemon_client()
-        .await?
-        .post(daemon_url("/v1/tilekit/net/status"))
-        .header("content-type", "application/json")
-        .send()
-        .await
-        .context("Could not reach the Tiles daemon")?;
-
-    if res.status().is_success() {
-        let resp_struct = res.json::<ApiResponse<NetworkStatusResponse>>().await?;
-        println!("Network Running: {}", resp_struct.data.is_network_running)
-    } else {
-        eprintln!(
-            "Failed to get the network status due to {:?}",
-            res.text()
-                .await
-                .unwrap_or_else(|_| "Couldn't read the body".to_string())
-        )
-    }
-    Ok(())
-}
-
-pub async fn sync_with_peer_cli(handle: String) -> Result<()> {
-    let res = daemon_client()
-        .await?
-        .post(daemon_url("/v1/tilekit/net/sync-with-device"))
-        .body(json!(SyncParams { handle }).to_string())
-        .header("content-type", "application/json")
-        .send()
-        .await
-        .context("Could not reach the Tiles daemon")?;
-    if res.status().is_success() {
-        let resp_struct = res.json::<ApiResponse<SimpleResponse>>().await?;
-        println!("{}", resp_struct.data.message);
-    } else {
-        eprintln!(
-            "Failed to process the sync due to {}",
-            res.text()
-                .await
-                .unwrap_or_else(|_| "Couldn't read the body".to_string())
-        )
-    }
-    Ok(())
 }
 
 /// Connect through the daemon and keep its event stream open until the REPL exits.
@@ -848,6 +759,7 @@ mod tests {
     use axum::{body::Body, http::Request};
     use http_body_util::BodyExt;
     use reqwest::StatusCode;
+    use serde_json::json;
     use tower::ServiceExt;
 
     #[tokio::test]

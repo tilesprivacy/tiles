@@ -3,12 +3,13 @@
 use crate::{
     core::{
         account::local::{
-            RootUser, create_root_account, get_root_user_details, save_root_account_with_provider,
+            RootUser, create_root_account, get_root_user_details, get_user,
+            save_root_account_with_provider, set_nickname, update_user,
         },
         init_account,
         storage::db::{DBTYPE, Dbconn, get_db_conn},
     },
-    daemon::{ApiJson, ApiResponse, AppError, AppState},
+    daemon::{ApiJson, ApiResponse, AppError, AppState, authz::UpdatePeerParams},
     utils::config::{ConfigProvider, DefaultProvider, get_or_create_config},
 };
 use axum::{
@@ -21,8 +22,15 @@ use std::sync::Arc;
 
 #[derive(Deserialize)]
 struct CreateAccount {
+    #[serde(default)]
+    nickname: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct SetNickname {
     nickname: String,
 }
+
 /// Routers for account apis
 ///
 /// These are to be merged with the main router in daemon/mod.rs
@@ -30,6 +38,10 @@ pub fn account_router() -> Router<Arc<AppState>> {
     Router::new()
         .route("/v1/tilekit/account/status", get(status))
         .route("/v1/tilekit/account/create", post(create_account))
+        .route(
+            "/v1/tilekit/account/set-nickname",
+            post(set_account_nickname),
+        )
 }
 
 async fn status() -> Result<impl IntoResponse, AppError> {
@@ -92,7 +104,7 @@ async fn do_create_account(
         Err(AppError::AlreadyExists(err_msg))
     } else {
         let root_user_config = RootUser::new(
-            &create_root_account(&config, Some(payload.nickname))
+            &create_root_account(&config, payload.nickname)
                 .await
                 .map_err(|e| AppError::InternalServerError(e.to_string()))?,
         )
@@ -104,12 +116,71 @@ async fn do_create_account(
     }
 }
 
+async fn set_account_nickname(
+    ApiJson(payload): ApiJson<SetNickname>,
+) -> Result<impl IntoResponse, AppError> {
+    let updated = do_set_nickname(DefaultProvider, &payload.nickname)?;
+    sync_nickname_to_db(&updated)?;
+    Ok(ApiResponse::success(updated))
+}
+
+fn do_set_nickname(
+    provider: impl ConfigProvider + Clone,
+    nickname: &str,
+) -> Result<RootUser, AppError> {
+    let nickname = nickname.trim();
+    if nickname.is_empty() {
+        return Err(AppError::BadRequest("Nickname cannot be empty".to_owned()));
+    }
+
+    let config = get_or_create_config(provider.clone())
+        .map_err(|e| AppError::InternalServerError(e.to_string()))?;
+    let root_user_details =
+        get_root_user_details(&config).map_err(|e| AppError::InternalServerError(e.to_string()))?;
+
+    if root_user_details.id.is_empty() {
+        return Err(AppError::NotFound(
+            "Not local account found, please create one".to_owned(),
+        ));
+    }
+
+    let updated_table = set_nickname(&config, nickname)
+        .map_err(|e| AppError::InternalServerError(e.to_string()))?;
+    let updated_user =
+        RootUser::new(&updated_table).map_err(|e| AppError::InternalServerError(e.to_string()))?;
+    save_root_account_with_provider(config, &updated_table, provider)
+        .map_err(|e| AppError::InternalServerError(e.to_string()))?;
+
+    Ok(updated_user)
+}
+
+fn sync_nickname_to_db(root_user: &RootUser) -> Result<(), AppError> {
+    let common_db =
+        get_db_conn(&DBTYPE::COMMON).map_err(|e| AppError::InternalServerError(e.to_string()))?;
+    if get_user(&common_db, &root_user.id)
+        .map_err(|e| AppError::InternalServerError(e.to_string()))?
+        .is_some()
+    {
+        update_user(
+            &common_db,
+            UpdatePeerParams {
+                user_did: root_user.id.clone(),
+                username: Some(root_user.nickname.clone()),
+            },
+        )
+        .map_err(|e| AppError::InternalServerError(e.to_string()))?;
+    } else {
+        save_account_to_db()?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 pub mod tests {
 
     use crate::{
-        daemon::account::{CreateAccount, do_create_account, get_account_status},
-        utils::config::ConfigProvider,
+        daemon::account::{CreateAccount, do_create_account, do_set_nickname, get_account_status},
+        utils::config::{ConfigProvider, get_or_create_config},
     };
     use anyhow::Result;
     use axum::response::IntoResponse;
@@ -177,7 +248,7 @@ pub mod tests {
         let res = do_create_account(
             mock_provider.clone(),
             CreateAccount {
-                nickname: "madclaws".to_owned(),
+                nickname: Some("madclaws".to_owned()),
             },
         )
         .await;
@@ -194,22 +265,26 @@ pub mod tests {
                 .contains("madclaws")
         );
 
-        // For this test to work we need to refactor a lot, since some other
-        // fns are using DefaultProvider
-        // Fails, as the account exist already
-        // let res = do_create_account(
-        //     mock_provider,
-        //     CreateAccount {
-        //         nickname: "madclaws".to_owned(),
-        //     },
-        // )
-        // .await;
+        let updated = do_set_nickname(mock_provider.clone(), "new-nick").unwrap();
+        assert_eq!(updated.nickname, "new-nick");
+        let saved_config = get_or_create_config(mock_provider).unwrap();
+        assert_eq!(
+            saved_config["root-user"]["nickname"].as_str(),
+            Some("new-nick")
+        );
+    }
 
-        // assert!(res.is_ok());
-        // let response = res.into_response();
-        // // assert_eq!(response.status(), StatusCode::CONFLICT);
-        // let body = response.into_body().collect().await.unwrap();
-        // let b_bytes = body.to_bytes();
-        // println!("{:?}", b_bytes);
+    #[test]
+    fn test_set_nickname_errors_when_missing_account_or_empty() {
+        let tmp_dir = tempdir().unwrap();
+        let mock_provider = MockProvider {
+            tmp_path: tmp_dir.path().to_path_buf(),
+        };
+
+        let missing = do_set_nickname(mock_provider.clone(), "alice").unwrap_err();
+        assert_eq!(missing.into_response().status(), StatusCode::NOT_FOUND);
+
+        let empty = do_set_nickname(mock_provider, "   ").unwrap_err();
+        assert_eq!(empty.into_response().status(), StatusCode::BAD_REQUEST);
     }
 }
