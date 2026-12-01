@@ -8,6 +8,8 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value, json};
 
+use crate::sse::take_raw_events_bytes;
+
 /// The running daemon's HTTP API, as the CLI calls it
 #[derive(Debug, Clone)]
 pub struct DaemonApi {
@@ -164,6 +166,68 @@ pub(crate) enum WebUiState {
 #[derive(Deserialize)]
 struct InferenceDaemonResponse {
     daemon: bool,
+}
+
+#[derive(Deserialize)]
+struct DataPathResponse {
+    path: String,
+}
+
+/// Model identity reported by the daemon's running agent
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct AgentModelInfo {
+    pub id: String,
+    pub name: String,
+}
+
+/// Current state of the daemon's running agent
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentState {
+    pub model: AgentModelInfo,
+    pub thinking_level: String,
+    pub is_streaming: bool,
+    pub session_id: String,
+}
+
+/// A skill loaded by the daemon's agent
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct Skill {
+    pub name: String,
+    pub description: String,
+}
+
+/// Streamed events emitted by `POST /v1/tilekit/agent/prompt`
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PromptEvent {
+    TextStart,
+    TextDelta(String),
+    TextEnd,
+    ThinkingStart,
+    ThinkingDelta(String),
+    ThinkingEnd,
+    ToolcallStart,
+    ToolcallDelta(String),
+    ToolcallEnd,
+    TurnEnd,
+    AgentSettled,
+    SaveFailed(String),
+    Error(String),
+}
+
+#[derive(Deserialize)]
+struct SessionIdResponse {
+    id: String,
+}
+
+#[derive(Deserialize)]
+struct ThinkingLevelResponse {
+    level: String,
+}
+
+#[derive(Deserialize)]
+struct SkillsResponse {
+    skills: Vec<Skill>,
 }
 
 impl DaemonApi {
@@ -511,6 +575,17 @@ impl DaemonApi {
         Ok(response.daemon)
     }
 
+    pub(crate) async fn fetch_data_path(&self) -> Result<String> {
+        let res = self
+            .client
+            .get(format!("{}/v1/tilekit/config/data/path", self.address))
+            .send()
+            .await
+            .context("Could not reach the Tiles daemon")?;
+        let response: DataPathResponse = response_data(res).await?;
+        Ok(response.path)
+    }
+
     pub(crate) async fn set_data_path(&self, path: &str) -> Result<String> {
         let res = self
             .post_json("/v1/tilekit/config/data/set-path", &json!({ "path": path }))
@@ -519,6 +594,135 @@ impl DaemonApi {
             .context("Could not reach the Tiles daemon")?;
         let response: SimpleMessage = response_data(res).await?;
         Ok(response.message)
+    }
+
+    /// Starts the daemon's agent if it isn't running yet
+    pub async fn start_agent(&self) -> Result<String> {
+        let res = self
+            .post_empty("/v1/tilekit/agent/start")
+            .send()
+            .await
+            .context("Could not reach the Tiles daemon")?;
+        let response: SimpleMessage = response_data(res).await?;
+        Ok(response.message)
+    }
+
+    /// Ends the daemon agent's current session gracefully
+    pub async fn end_agent_session(&self) -> Result<String> {
+        let res = self
+            .post_empty("/v1/tilekit/agent/end_session")
+            .send()
+            .await
+            .context("Could not reach the Tiles daemon")?;
+        let response: SimpleMessage = response_data(res).await?;
+        Ok(response.message)
+    }
+
+    /// Reads the running agent's current model, thinking level, and session id
+    pub async fn fetch_agent_state(&self) -> Result<AgentState> {
+        let res = self
+            .client
+            .get(format!("{}/v1/tilekit/agent/state", self.address))
+            .send()
+            .await
+            .context("Could not reach the Tiles daemon")?;
+        response_data(res).await
+    }
+
+    /// Updates the running agent's thinking level, returning the level active afterwards
+    pub async fn set_thinking_level(&self, level: &str) -> Result<String> {
+        let res = self
+            .post_json(
+                "/v1/tilekit/agent/thinking-level",
+                &json!({ "level": level }),
+            )
+            .send()
+            .await
+            .context("Could not reach the Tiles daemon")?;
+        let response: ThinkingLevelResponse = response_data(res).await?;
+        Ok(response.level)
+    }
+
+    /// Lists the skills loaded by the running agent
+    pub async fn fetch_skills(&self) -> Result<Vec<Skill>> {
+        let res = self
+            .client
+            .get(format!("{}/v1/tilekit/agent/skills", self.address))
+            .send()
+            .await
+            .context("Could not reach the Tiles daemon")?;
+        let response: SkillsResponse = response_data(res).await?;
+        Ok(response.skills)
+    }
+
+    /// Starts a fresh chat session in the daemon, optionally from raw Modelfile text
+    pub async fn create_session(&self, modelfile: Option<&str>) -> Result<String> {
+        let body = match modelfile {
+            Some(text) => json!({ "modelfile": text }),
+            None => json!({}),
+        };
+        let res = self
+            .post_json("/v1/tilekit/session/new", &body)
+            .send()
+            .await
+            .context("Could not reach the Tiles daemon")?;
+        let response: SessionIdResponse = response_data(res).await?;
+        Ok(response.id)
+    }
+
+    /// Resumes an existing chat session in the daemon, optionally overriding the Modelfile
+    pub async fn resume_session(
+        &self,
+        session_id: &str,
+        modelfile: Option<&str>,
+    ) -> Result<String> {
+        let mut body = Map::new();
+        body.insert(
+            "session_id".to_owned(),
+            Value::String(session_id.to_owned()),
+        );
+        if let Some(text) = modelfile {
+            body.insert("modelfile".to_owned(), Value::String(text.to_owned()));
+        }
+        let res = self
+            .post_json("/v1/tilekit/session/resume", &Value::Object(body))
+            .send()
+            .await
+            .context("Could not reach the Tiles daemon")?;
+        let response: SessionIdResponse = response_data(res).await?;
+        Ok(response.id)
+    }
+
+    /// Sends a prompt to the daemon agent and streams parsed SSE events to `on_event`
+    pub async fn stream_prompt(
+        &self,
+        message: &str,
+        mut on_event: impl FnMut(PromptEvent),
+    ) -> Result<()> {
+        let res = self
+            .post_json("/v1/tilekit/agent/prompt", &json!({ "message": message }))
+            .send()
+            .await
+            .context("Could not reach the Tiles daemon")?;
+        if !res.status().is_success() {
+            let body: Value = res.json().await.unwrap_or_default();
+            let reason = body["reason"]
+                .as_str()
+                .unwrap_or("The Tiles daemon refused the prompt");
+            bail!("{reason}");
+        }
+
+        let mut res = res;
+        let mut pending = Vec::new();
+        while let Some(chunk) = res.chunk().await? {
+            pending.extend_from_slice(&chunk);
+            for (name, raw) in take_raw_events_bytes(&mut pending) {
+                if let Some(event) = parse_prompt_event(&name, &raw) {
+                    on_event(event);
+                }
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn post_json(&self, path: &str, body: &Value) -> RequestBuilder {
@@ -531,6 +735,49 @@ impl DaemonApi {
         self.client
             .post(format!("{}{path}", self.address))
             .header(CONTENT_TYPE, "application/json")
+    }
+}
+
+fn parse_prompt_event(name: &str, raw: &str) -> Option<PromptEvent> {
+    match name {
+        "message_update" => {
+            let value: Value = serde_json::from_str(raw).ok()?;
+            let event = value.get("assistantMessageEvent")?;
+            let kind = event.get("type")?.as_str()?;
+            let delta = event
+                .get("delta")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            match kind {
+                "text_start" => Some(PromptEvent::TextStart),
+                "text_delta" => delta.map(PromptEvent::TextDelta),
+                "text_end" => Some(PromptEvent::TextEnd),
+                "thinking_start" => Some(PromptEvent::ThinkingStart),
+                "thinking_delta" => delta.map(PromptEvent::ThinkingDelta),
+                "thinking_end" => Some(PromptEvent::ThinkingEnd),
+                "toolcall_start" => Some(PromptEvent::ToolcallStart),
+                "toolcall_delta" => delta.map(PromptEvent::ToolcallDelta),
+                "toolcall_end" => Some(PromptEvent::ToolcallEnd),
+                _ => None,
+            }
+        }
+        "turn_end" => Some(PromptEvent::TurnEnd),
+        "agent_settled" => Some(PromptEvent::AgentSettled),
+        "save_failed" => {
+            let reason = serde_json::from_str::<Value>(raw)
+                .ok()
+                .and_then(|v| v["reason"].as_str().map(str::to_owned))
+                .unwrap_or_else(|| raw.to_owned());
+            Some(PromptEvent::SaveFailed(reason))
+        }
+        "error" => {
+            let reason = serde_json::from_str::<Value>(raw)
+                .ok()
+                .and_then(|v| v["reason"].as_str().map(str::to_owned))
+                .unwrap_or_else(|| raw.to_owned());
+            Some(PromptEvent::Error(reason))
+        }
+        _ => None,
     }
 }
 
@@ -1292,11 +1539,234 @@ mod tests {
             .mount(&config_server)
             .await;
 
+        Mock::given(method("GET"))
+            .and(path("/v1/tilekit/config/data/path"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "status": "success",
+                "data": { "path": "/tmp/tiles-data" }
+            })))
+            .mount(&config_server)
+            .await;
+
         let api = api_for(&config_server);
         assert!(api.set_inference_daemon(true).await.unwrap());
+        assert_eq!(api.fetch_data_path().await.unwrap(), "/tmp/tiles-data");
         assert_eq!(
             api.set_data_path("/tmp/tiles-data").await.unwrap(),
             "Memory path set successfully at /tmp/tiles-data"
+        );
+    }
+
+    #[tokio::test]
+    async fn agent_and_session_routes_round_trip() {
+        let server = MockServer::start().await;
+
+        Mock::given(method("POST"))
+            .and(path("/v1/tilekit/agent/start"))
+            .and(header("content-type", "application/json"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "status": "success",
+                "data": { "message": "started agent" }
+            })))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("POST"))
+            .and(path("/v1/tilekit/agent/end_session"))
+            .and(header("content-type", "application/json"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "status": "success",
+                "data": { "message": "Successfully ended current session" }
+            })))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/v1/tilekit/agent/state"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "status": "success",
+                "data": {
+                    "model": { "id": "llama", "name": "Llama 3" },
+                    "thinkingLevel": "medium",
+                    "isStreaming": false,
+                    "sessionId": "sess-1"
+                }
+            })))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("POST"))
+            .and(path("/v1/tilekit/agent/thinking-level"))
+            .and(body_json(json!({ "level": "high" })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "status": "success",
+                "data": { "level": "high" }
+            })))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/v1/tilekit/agent/skills"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "status": "success",
+                "data": {
+                    "skills": [
+                        { "name": "review", "description": "Review code changes" }
+                    ]
+                }
+            })))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("POST"))
+            .and(path("/v1/tilekit/session/new"))
+            .and(body_json(json!({ "modelfile": "FROM qwen" })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "status": "success",
+                "data": { "id": "sess-new" }
+            })))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("POST"))
+            .and(path("/v1/tilekit/session/resume"))
+            .and(body_json(json!({ "session_id": "sess-old" })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "status": "success",
+                "data": { "id": "sess-old" }
+            })))
+            .mount(&server)
+            .await;
+
+        let api = api_for(&server);
+        assert_eq!(api.start_agent().await.unwrap(), "started agent");
+        assert_eq!(
+            api.end_agent_session().await.unwrap(),
+            "Successfully ended current session"
+        );
+        assert_eq!(
+            api.fetch_agent_state().await.unwrap(),
+            AgentState {
+                model: AgentModelInfo {
+                    id: "llama".to_owned(),
+                    name: "Llama 3".to_owned(),
+                },
+                thinking_level: "medium".to_owned(),
+                is_streaming: false,
+                session_id: "sess-1".to_owned(),
+            }
+        );
+        assert_eq!(api.set_thinking_level("high").await.unwrap(), "high");
+        assert_eq!(
+            api.fetch_skills().await.unwrap(),
+            vec![Skill {
+                name: "review".to_owned(),
+                description: "Review code changes".to_owned(),
+            }]
+        );
+        assert_eq!(
+            api.create_session(Some("FROM qwen")).await.unwrap(),
+            "sess-new"
+        );
+        assert_eq!(
+            api.resume_session("sess-old", None).await.unwrap(),
+            "sess-old"
+        );
+    }
+
+    #[tokio::test]
+    async fn stream_prompt_parses_sse_updates_errors_and_settlement() {
+        let server = MockServer::start().await;
+        let sse_body = concat!(
+            "event: message_update\n",
+            "data: {\"type\":\"message_update\",\"assistantMessageEvent\":{\"type\":\"thinking_start\"}}\n\n",
+            "event: message_update\n",
+            "data: {\"type\":\"message_update\",\"assistantMessageEvent\":{\"type\":\"thinking_delta\",\"delta\":\"hmm\"}}\n\n",
+            "event: message_update\n",
+            "data: {\"type\":\"message_update\",\"assistantMessageEvent\":{\"type\":\"thinking_end\"}}\n\n",
+            "event: message_update\n",
+            "data: {\"type\":\"message_update\",\"assistantMessageEvent\":{\"type\":\"text_start\"}}\n\n",
+            "event: message_update\n",
+            "data: {\"type\":\"message_update\",\"assistantMessageEvent\":{\"type\":\"text_delta\",\"delta\":\"hello\"}}\n\n",
+            "event: turn_end\n",
+            "data: {\"type\":\"turn_end\"}\n\n",
+            "event: save_failed\n",
+            "data: {\"type\":\"save_failed\",\"reason\":\"db locked\"}\n\n",
+            "event: error\n",
+            "data: Pi didn't take the prompt\n\n",
+            "event: agent_settled\n",
+            "data: {\"type\":\"agent_settled\"}\n\n",
+        );
+
+        Mock::given(method("POST"))
+            .and(path("/v1/tilekit/agent/prompt"))
+            .and(body_json(json!({ "message": "hi" })))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_string(sse_body),
+            )
+            .mount(&server)
+            .await;
+
+        let mut events = Vec::new();
+        api_for(&server)
+            .stream_prompt("hi", |event| events.push(event))
+            .await
+            .unwrap();
+
+        assert_eq!(
+            events,
+            vec![
+                PromptEvent::ThinkingStart,
+                PromptEvent::ThinkingDelta("hmm".to_owned()),
+                PromptEvent::ThinkingEnd,
+                PromptEvent::TextStart,
+                PromptEvent::TextDelta("hello".to_owned()),
+                PromptEvent::TurnEnd,
+                PromptEvent::SaveFailed("db locked".to_owned()),
+                PromptEvent::Error("Pi didn't take the prompt".to_owned()),
+                PromptEvent::AgentSettled,
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn stream_prompt_delivers_save_failed_after_agent_settled() {
+        let server = MockServer::start().await;
+        let sse_body = concat!(
+            "event: message_update\n",
+            "data: {\"type\":\"message_update\",\"assistantMessageEvent\":{\"type\":\"text_delta\",\"delta\":\"café\"}}\n\n",
+            "event: agent_settled\n",
+            "data: {\"type\":\"agent_settled\"}\n\n",
+            "event: save_failed\n",
+            "data: {\"type\":\"save_failed\",\"reason\":\"disk full\"}\n\n",
+        );
+
+        Mock::given(method("POST"))
+            .and(path("/v1/tilekit/agent/prompt"))
+            .and(body_json(json!({ "message": "hi" })))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_string(sse_body),
+            )
+            .mount(&server)
+            .await;
+
+        let mut events = Vec::new();
+        api_for(&server)
+            .stream_prompt("hi", |event| events.push(event))
+            .await
+            .unwrap();
+
+        assert_eq!(
+            events,
+            vec![
+                PromptEvent::TextDelta("café".to_owned()),
+                PromptEvent::AgentSettled,
+                PromptEvent::SaveFailed("disk full".to_owned()),
+            ]
         );
     }
 }

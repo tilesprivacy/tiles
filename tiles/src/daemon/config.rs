@@ -12,10 +12,12 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
 use crate::{
+    core::{account::local::get_root_user_details, init_account, storage::db::init_db},
     daemon::{ApiJson, ApiResponse, AppError, AppState},
     utils::config::{
-        InferenceConfig, InvalidSetting, LlamaSetting, get_inference_config, get_llama_settings,
-        llama_setting_names, set_user_data_path, update_inference_config, update_llama_settings,
+        ConfigProvider, DefaultProvider, InferenceConfig, InvalidSetting, LlamaSetting,
+        get_inference_config, get_llama_settings, get_or_create_config, llama_setting_names,
+        set_user_data_path, update_inference_config, update_llama_settings,
     },
 };
 
@@ -27,6 +29,7 @@ pub fn config_router() -> Router<Arc<AppState>> {
         .route("/v1/tilekit/config/llama/set", post(set_llama_settings))
         .route("/v1/tilekit/config/llama/reset", post(reset_llama_settings))
         .route("/v1/tilekit/config/inference", post(set_inference_config))
+        .route("/v1/tilekit/config/data/path", get(get_data_path))
         .route("/v1/tilekit/config/data/set-path", post(set_data_path))
 }
 
@@ -104,6 +107,19 @@ async fn set_inference_config(
     Ok(ApiResponse::success(json!({ "daemon": body.daemon })))
 }
 
+async fn get_data_path() -> Result<impl IntoResponse, AppError> {
+    get_data_path_with(DefaultProvider)
+}
+
+fn get_data_path_with(provider: impl ConfigProvider) -> Result<impl IntoResponse, AppError> {
+    let path = provider
+        .get_user_data_dir()
+        .map_err(|err| AppError::InternalServerError(format!("Couldn't use config.toml: {err}")))?;
+    Ok(ApiResponse::success(json!({
+        "path": path.display().to_string(),
+    })))
+}
+
 #[derive(Deserialize)]
 struct DataPathRequest {
     path: String,
@@ -122,6 +138,20 @@ async fn set_data_path(
     }
     let message = set_user_data_path(path)
         .map_err(|err| AppError::InternalServerError(format!("Couldn't use config.toml: {err}")))?;
+    // Initialize SQLite databases (and sync any existing local account) in the newly selected directory
+    let db_conn = init_db().map_err(|err| {
+        AppError::InternalServerError(format!("Couldn't initialize storage in {path}: {err}"))
+    })?;
+    let config = get_or_create_config(DefaultProvider)
+        .map_err(|err| AppError::InternalServerError(format!("Couldn't use config.toml: {err}")))?;
+    let root_user = get_root_user_details(&config).map_err(|err| {
+        AppError::InternalServerError(format!("Couldn't read root account: {err}"))
+    })?;
+    if !root_user.id.is_empty() {
+        init_account(&db_conn).map_err(|err| {
+            AppError::InternalServerError(format!("Couldn't sync account to storage: {err}"))
+        })?;
+    }
     Ok(ApiResponse::success(
         json!({ "path": path, "message": message }),
     ))
@@ -203,5 +233,18 @@ mod tests {
                 .unwrap()
                 .contains("Not a valid path")
         );
+    }
+
+    #[tokio::test]
+    async fn data_path_returns_the_providers_user_data_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let provider = crate::daemon::account::tests::MockProvider {
+            tmp_path: tmp.path().to_path_buf(),
+        };
+        let response = get_data_path_with(provider).unwrap().into_response();
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let body: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["data"]["path"], tmp.path().display().to_string());
     }
 }

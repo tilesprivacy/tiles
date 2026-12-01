@@ -18,7 +18,6 @@ pub mod agent;
 pub mod chats;
 pub mod health;
 pub mod network;
-pub mod plugin;
 pub mod server;
 pub mod service;
 pub mod storage;

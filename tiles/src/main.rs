@@ -4,11 +4,7 @@ use std::{env, error::Error};
 
 use clap::{Args, CommandFactory, Parser, Subcommand};
 use tiles::{
-    core::{
-        self,
-        plugin::{self, install, uninstall},
-        service,
-    },
+    core::{self, service},
     daemon::{
         daemon_api, get_or_set_daemon_port,
         net::{
@@ -73,8 +69,6 @@ const CLI_HELP_TEMPLATE: &str = concat!(
     "    daemon    Configure daemon behavior\n",
     "    service   Run Tiles in the background from login\n",
     "    network   Configure Tiles network\n\n",
-    "  Tools\n",
-    "    plugin    Manage plugins such as skills, extensions etc\n\n",
     "Options:\n",
     "  -h, --help       Show help\n",
     "  -V, --version    Show version\n\n",
@@ -113,9 +107,6 @@ enum Commands {
 
     #[command(flatten, next_help_heading = "System")]
     System(SystemCommands),
-
-    #[command(flatten, next_help_heading = "Plugins")]
-    Tools(ToolsCommandsGroup),
 
     Uninstall {
         #[arg(long)]
@@ -435,32 +426,6 @@ enum NetworkCommands {
     Stop,
 }
 
-#[derive(Debug, Subcommand)]
-enum ToolsCommandsGroup {
-    /// Manage Plugins
-    Plugin(PluginArgs),
-}
-#[derive(Debug, Args)]
-#[command(args_conflicts_with_subcommands = true)]
-#[command(flatten_help = true)]
-struct PluginArgs {
-    #[command(subcommand)]
-    command: PluginCommands,
-}
-
-#[derive(Debug, Subcommand)]
-enum PluginCommands {
-    List,
-    /// Install a plugin
-    Install {
-        path: String,
-    },
-
-    /// Uninstall a plugin
-    Uninstall {
-        name: String,
-    },
-}
 #[derive(Debug, Args)]
 #[command(args_conflicts_with_subcommands = true)]
 #[command(flatten_help = true)]
@@ -544,7 +509,7 @@ pub async fn main() -> Result<(), Box<dyn Error>> {
 
     let daemon_port = get_or_set_daemon_port();
     log::info!("DAEMON PORT: {}", daemon_port);
-    let db_conn = core::init()?;
+    let _ = core::init()?;
 
     match cli.command {
         None => {
@@ -556,18 +521,15 @@ pub async fn main() -> Result<(), Box<dyn Error>> {
                 remote: cli.flags.remote,
             };
 
-            commands::run_setup_for_ftue(&run_args)
+            tiles_cli::print_banner(env!("CARGO_PKG_VERSION"));
+            let api = daemon_api().await?;
+            tiles_cli::run_ftue(&api)
                 .await
                 .inspect_err(|e| eprintln!("Failed to setup Tiles due to {:?}", e))?;
             let _ = commands::try_app_update().await;
 
-            // trying to run the tiles daemon in background concurrently
-            // if !cfg!(debug_assertions) {
-            let t = tokio::spawn(async move {
-                let _ = start_cmd(None).await;
-            });
-            t.await?;
-            // }
+            // Re-open storage after FTUE in case onboarding selected a custom data directory
+            let db_conn = core::init()?;
             core::init_account(&db_conn)
                 .inspect_err(|e| eprintln!("Tiles core init failed due to {:?}", e))?;
             if !cli.flags.no_repl {
@@ -586,14 +548,14 @@ pub async fn main() -> Result<(), Box<dyn Error>> {
                 llama_config: llama_config_from_flags(&flags),
                 remote: flags.remote,
             };
-            commands::run_setup_for_ftue(&run_args)
+            tiles_cli::print_banner(env!("CARGO_PKG_VERSION"));
+            let api = daemon_api().await?;
+            tiles_cli::run_ftue(&api)
                 .await
                 .inspect_err(|e| eprintln!("Failed to setup Tiles due to {:?}", e))?;
 
-            let t = tokio::spawn(async move {
-                let _ = start_cmd(None).await;
-            });
-            t.await?;
+            // Re-open storage after FTUE in case onboarding selected a custom data directory
+            let db_conn = core::init()?;
             core::init_account(&db_conn)
                 .inspect_err(|e| eprintln!("Tiles core init failed due to {:?}", e))?;
             repl::run(run_args, &db_conn)
@@ -672,26 +634,6 @@ pub async fn main() -> Result<(), Box<dyn Error>> {
                 ServiceCommands::Stop => {
                     service::stop()?;
                     println!("Service stopped");
-                }
-            }
-        }
-        Some(Commands::Tools(ToolsCommandsGroup::Plugin(plugin_args))) => {
-            match plugin_args.command {
-                PluginCommands::List => {
-                    plugin::list()?;
-                }
-                PluginCommands::Install { path } => match install(path).await {
-                    Ok(resp) => println!("{}", resp),
-                    Err(err) => eprintln!("Plugin failed to install due to {:?}", err),
-                },
-                PluginCommands::Uninstall { name } => {
-                    // handle uninstall
-                    match uninstall(&name) {
-                        Ok(resp) => println!("{}", resp),
-                        Err(_err) => eprintln!(
-                            "Plugin failed to uninstall, please check if the name is correct and try again"
-                        ),
-                    }
                 }
             }
         }
