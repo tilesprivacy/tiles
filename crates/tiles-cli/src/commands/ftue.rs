@@ -6,6 +6,7 @@ use anyhow::{Result, anyhow};
 use owo_colors::OwoColorize;
 
 use crate::api::{CreateAccountOutcome, DaemonApi, LocalAccount};
+use crate::commands::data::resolve_data_path;
 
 const FTUE_VERSION_TITLE: &str = "Tiles";
 const PRODUCT_DESCRIPTION: &str = "A local-first, collaborative AI assistant that works for you. Built with open models and decentralized protocols";
@@ -195,7 +196,16 @@ async fn setup_default_user_data_dir(
                 continue;
             }
 
-            match api.set_data_path(custom_path).await {
+            let resolved = match resolve_data_path(custom_path) {
+                Ok(path) => path,
+                Err(err) => {
+                    let error_msg = format!("Try again, error setting user data path: {err:?}");
+                    writeln!(output, "{}", error_msg.red())?;
+                    continue;
+                }
+            };
+
+            match api.set_data_path(&resolved).await {
                 Ok(msg) => {
                     writeln!(output, "{}", msg.green())?;
                     return Ok(());
@@ -398,19 +408,21 @@ mod tests {
             .expect(1)
             .mount(&server)
             .await;
+        let expected_path = resolve_data_path(".").unwrap();
+        let expected_msg = format!("Memory path set successfully at {expected_path}");
         Mock::given(method("POST"))
             .and(path("/v1/tilekit/config/data/set-path"))
-            .and(body_json(json!({ "path": "/custom/data" })))
+            .and(body_json(json!({ "path": expected_path })))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({
                 "status": "success",
-                "data": { "path": "/custom/data", "message": "Memory path set successfully at /custom/data" }
+                "data": { "path": expected_path, "message": expected_msg }
             })))
             .expect(1)
             .mount(&server)
             .await;
 
         let api = DaemonApi::new(Client::new(), server.uri());
-        let mut input = Cursor::new(b"bob\ny\n/custom/data\n" as &[u8]);
+        let mut input = Cursor::new(b"bob\ny\n.\n" as &[u8]);
         let mut output = Vec::new();
 
         run_ftue_with_io(&api, &mut input, &mut output)
@@ -418,6 +430,6 @@ mod tests {
             .unwrap();
 
         let rendered = String::from_utf8(output).unwrap();
-        assert!(rendered.contains("Memory path set successfully at /custom/data"));
+        assert!(rendered.contains(&expected_msg));
     }
 }
