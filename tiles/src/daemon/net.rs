@@ -12,10 +12,8 @@ use crate::core::network::{
 };
 use crate::core::storage::db::get_db_conn;
 use crate::daemon::server::ping_server;
-use crate::daemon::{
-    ApiJson, ApiResponse, AppError, AppState, SimpleResponse, daemon_client, daemon_url,
-};
-use anyhow::{Context, Result, anyhow};
+use crate::daemon::{ApiJson, ApiResponse, AppError, AppState, SimpleResponse};
+use anyhow::{Result, anyhow};
 use axum::response::Sse;
 use axum::response::sse::{Event, KeepAlive};
 use axum::{
@@ -30,7 +28,6 @@ use iroh::Endpoint;
 use iroh_blobs::store::mem::MemStore;
 use iroh_gossip::Gossip;
 use serde::{Deserialize, Serialize};
-use tiles_cli::take_events;
 use tokio::sync::mpsc::{self, Sender};
 use tokio_rusqlite::rusqlite::Connection;
 use tokio_stream::wrappers::ReceiverStream;
@@ -598,160 +595,6 @@ pub(crate) async fn start_network_on_boot(state: Arc<AppState>) {
     }
 }
 
-/// Connect through the daemon and keep its event stream open until the REPL exits.
-pub async fn connect_remote_inference_cli(token: &str) -> Result<tokio::task::JoinHandle<()>> {
-    let response = daemon_client()
-        .await?
-        .post(daemon_url("/v1/tilekit/net/inference/connect"))
-        .json(&ConnectRemoteInferenceParams {
-            token: token.to_owned(),
-        })
-        .send()
-        .await
-        .context("Could not reach the Tiles daemon")?;
-
-    if !response.status().is_success() {
-        let status = response.status();
-        let body = response.text().await.unwrap_or_default();
-        return Err(anyhow!(
-            "Remote inference connection failed ({status}): {body}"
-        ));
-    }
-
-    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<Result<()>>();
-    let task = tokio::spawn(async move {
-        let mut response = response;
-        let mut pending = String::new();
-        let mut ready_tx = Some(ready_tx);
-
-        loop {
-            match response.chunk().await {
-                Ok(Some(chunk)) => {
-                    pending.push_str(&String::from_utf8_lossy(&chunk));
-                    for (name, data) in take_events(&mut pending) {
-                        match name.as_str() {
-                            "connected" => {
-                                if let Some(tx) = ready_tx.take() {
-                                    let _ = tx.send(Ok(()));
-                                }
-                            }
-                            "error" => {
-                                let reason =
-                                    data["reason"].as_str().unwrap_or("Remote inference failed");
-                                let detail = data["detail"].as_str().unwrap_or_default();
-                                let message = if detail.is_empty() {
-                                    reason.to_owned()
-                                } else {
-                                    format!("{reason}: {detail}")
-                                };
-                                if let Some(tx) = ready_tx.take() {
-                                    let _ = tx.send(Err(anyhow!(message)));
-                                    return;
-                                } else {
-                                    eprintln!("Remote inference: {message}");
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-                Ok(None) => {
-                    if let Some(tx) = ready_tx.take() {
-                        let _ = tx.send(Err(anyhow!(
-                            "The daemon closed remote inference before connecting"
-                        )));
-                    }
-                    return;
-                }
-                Err(err) => {
-                    if let Some(tx) = ready_tx.take() {
-                        let _ = tx.send(Err(err.into()));
-                    } else {
-                        eprintln!("Remote inference event stream failed: {err}");
-                    }
-                    return;
-                }
-            }
-        }
-    });
-
-    ready_rx
-        .await
-        .context("Remote inference event task stopped before connecting")??;
-    Ok(task)
-}
-
-pub async fn share_remote_inference_cli() -> Result<()> {
-    let res = daemon_client()
-        .await?
-        .post(daemon_url("/v1/tilekit/net/inference/share"))
-        .header("content-type", "application/json")
-        .send()
-        .await
-        .context("Could not reach the Tiles daemon")?;
-    if res.status().is_success() {
-        let resp_struct = res.json::<ApiResponse<SimpleResponse>>().await?;
-        println!(
-            "\nUse `tiles run --remote {}` on the other peer",
-            resp_struct.data.message
-        );
-    } else {
-        eprintln!(
-            "Failed to share remote inference {}",
-            res.text()
-                .await
-                .unwrap_or_else(|_| "Couldn't read the body".to_string())
-        )
-    }
-    Ok(())
-}
-
-pub async fn unshare_remote_inference_cli() -> Result<()> {
-    let res = daemon_client()
-        .await?
-        .post(daemon_url("/v1/tilekit/net/inference/unshare"))
-        .header("content-type", "application/json")
-        .send()
-        .await
-        .context("Could not reach the Tiles daemon")?;
-    if res.status().is_success() {
-        let resp_struct = res.json::<ApiResponse<SimpleResponse>>().await?;
-        println!("{}", resp_struct.data.message);
-    } else {
-        eprintln!(
-            "Failed to share remote inference {}",
-            res.text()
-                .await
-                .unwrap_or_else(|_| "Couldn't read the body".to_string())
-        )
-    }
-    Ok(())
-}
-pub async fn get_remote_inference_status_cli() -> Result<()> {
-    let res = daemon_client()
-        .await?
-        .get(daemon_url("/v1/tilekit/net/inference/status"))
-        .header("content-type", "application/json")
-        .send()
-        .await
-        .context("Could not reach the Tiles daemon")?;
-    if res.status().is_success() {
-        let resp_struct = res.json::<ApiResponse<RemoteStatus>>().await?;
-        println!(
-            "running: {}\nTicket: {}",
-            resp_struct.data.running,
-            resp_struct.data.ticket.unwrap_or_default()
-        );
-    } else {
-        eprintln!(
-            "Failed to share remote inference {}",
-            res.text()
-                .await
-                .unwrap_or_else(|_| "Couldn't read the body".to_string())
-        )
-    }
-    Ok(())
-}
 #[cfg(test)]
 mod tests {
     use super::*;

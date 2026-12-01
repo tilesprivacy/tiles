@@ -230,6 +230,13 @@ struct SkillsResponse {
     skills: Vec<Skill>,
 }
 
+/// Remote inference sharing status returned by the daemon
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct RemoteInferenceStatus {
+    pub running: bool,
+    pub ticket: Option<String>,
+}
+
 impl DaemonApi {
     /// `address` is where the daemon listens, like `http://127.0.0.1:1729`
     pub fn new(client: Client, address: String) -> Self {
@@ -725,6 +732,133 @@ impl DaemonApi {
         Ok(())
     }
 
+    /// Starts sharing local inference over the P2P network, returning the peer ticket
+    pub async fn share_remote_inference(&self) -> Result<String> {
+        let res = self
+            .post_empty("/v1/tilekit/net/inference/share")
+            .send()
+            .await
+            .context("Could not reach the Tiles daemon")?;
+        let response: SimpleMessage = response_data(res).await?;
+        Ok(response.message)
+    }
+
+    /// Stops sharing local inference over the P2P network
+    pub async fn unshare_remote_inference(&self) -> Result<String> {
+        let res = self
+            .post_empty("/v1/tilekit/net/inference/unshare")
+            .send()
+            .await
+            .context("Could not reach the Tiles daemon")?;
+        let response: SimpleMessage = response_data(res).await?;
+        Ok(response.message)
+    }
+
+    /// Reads whether local inference is currently shared and its ticket
+    pub async fn fetch_remote_inference_status(&self) -> Result<RemoteInferenceStatus> {
+        let res = self
+            .client
+            .get(format!("{}/v1/tilekit/net/inference/status", self.address))
+            .send()
+            .await
+            .context("Could not reach the Tiles daemon")?;
+        response_data(res).await
+    }
+
+    /// Disconnects the active remote inference client session
+    pub async fn disconnect_remote_inference(&self) -> Result<String> {
+        let res = self
+            .post_empty("/v1/tilekit/net/inference/disconnect")
+            .send()
+            .await
+            .context("Could not reach the Tiles daemon")?;
+        let response: SimpleMessage = response_data(res).await?;
+        Ok(response.message)
+    }
+
+    /// Connects to a peer's shared inference over the daemon's SSE stream, waiting for
+    /// `connected` and keeping the stream task alive until the caller aborts it
+    pub async fn connect_remote_inference(
+        &self,
+        token: &str,
+    ) -> Result<tokio::task::JoinHandle<()>> {
+        let response = self
+            .post_json(
+                "/v1/tilekit/net/inference/connect",
+                &json!({ "token": token }),
+            )
+            .send()
+            .await
+            .context("Could not reach the Tiles daemon")?;
+
+        if !response.status().is_success() {
+            let status = response.status();
+            let body = response.text().await.unwrap_or_default();
+            let reason = serde_json::from_str::<Value>(&body)
+                .ok()
+                .and_then(|v| v["reason"].as_str().map(str::to_owned));
+            match reason {
+                Some(reason) => bail!("{reason}"),
+                None => bail!("Remote inference connection failed ({status}): {body}"),
+            }
+        }
+
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<Result<()>>();
+        let task = tokio::spawn(async move {
+            let mut response = response;
+            let mut pending = Vec::new();
+            let mut ready_tx = Some(ready_tx);
+
+            loop {
+                match response.chunk().await {
+                    Ok(Some(chunk)) => {
+                        pending.extend_from_slice(&chunk);
+                        for (name, raw) in take_raw_events_bytes(&mut pending) {
+                            match name.as_str() {
+                                "connected" => {
+                                    if let Some(tx) = ready_tx.take() {
+                                        let _ = tx.send(Ok(()));
+                                    }
+                                }
+                                "error" => {
+                                    let message = parse_remote_error(&raw);
+                                    if let Some(tx) = ready_tx.take() {
+                                        let _ = tx.send(Err(anyhow!(message)));
+                                        return;
+                                    } else {
+                                        eprintln!("Remote inference: {message}");
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    Ok(None) => {
+                        if let Some(tx) = ready_tx.take() {
+                            let _ = tx.send(Err(anyhow!(
+                                "The daemon closed remote inference before connecting"
+                            )));
+                        }
+                        return;
+                    }
+                    Err(err) => {
+                        if let Some(tx) = ready_tx.take() {
+                            let _ = tx.send(Err(err.into()));
+                        } else {
+                            eprintln!("Remote inference event stream failed: {err}");
+                        }
+                        return;
+                    }
+                }
+            }
+        });
+
+        ready_rx
+            .await
+            .context("Remote inference event task stopped before connecting")??;
+        Ok(task)
+    }
+
     pub(crate) fn post_json(&self, path: &str, body: &Value) -> RequestBuilder {
         self.client
             .post(format!("{}{path}", self.address))
@@ -735,6 +869,23 @@ impl DaemonApi {
         self.client
             .post(format!("{}{path}", self.address))
             .header(CONTENT_TYPE, "application/json")
+    }
+}
+
+fn parse_remote_error(raw: &str) -> String {
+    let Ok(data) = serde_json::from_str::<Value>(raw) else {
+        return if raw.is_empty() {
+            "Remote inference failed".to_owned()
+        } else {
+            raw.to_owned()
+        };
+    };
+    let reason = data["reason"].as_str().unwrap_or("Remote inference failed");
+    let detail = data["detail"].as_str().unwrap_or_default();
+    if detail.is_empty() {
+        reason.to_owned()
+    } else {
+        format!("{reason}: {detail}")
     }
 }
 
@@ -1768,5 +1919,122 @@ mod tests {
                 PromptEvent::SaveFailed("disk full".to_owned()),
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn remote_inference_routes_round_trip() {
+        let server = MockServer::start().await;
+
+        Mock::given(method("POST"))
+            .and(path("/v1/tilekit/net/inference/share"))
+            .and(header("content-type", "application/json"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "status": "success",
+                "data": { "message": "ticket-123" }
+            })))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/v1/tilekit/net/inference/status"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "status": "success",
+                "data": { "running": true, "ticket": "ticket-123" }
+            })))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("POST"))
+            .and(path("/v1/tilekit/net/inference/unshare"))
+            .and(header("content-type", "application/json"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "status": "success",
+                "data": { "message": "Remote inference unshared" }
+            })))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("POST"))
+            .and(path("/v1/tilekit/net/inference/disconnect"))
+            .and(header("content-type", "application/json"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "status": "success",
+                "data": { "message": "Remote inference disconnected" }
+            })))
+            .mount(&server)
+            .await;
+
+        let api = api_for(&server);
+        assert_eq!(api.share_remote_inference().await.unwrap(), "ticket-123");
+        assert_eq!(
+            api.fetch_remote_inference_status().await.unwrap(),
+            RemoteInferenceStatus {
+                running: true,
+                ticket: Some("ticket-123".to_owned()),
+            }
+        );
+        assert_eq!(
+            api.unshare_remote_inference().await.unwrap(),
+            "Remote inference unshared"
+        );
+        assert_eq!(
+            api.disconnect_remote_inference().await.unwrap(),
+            "Remote inference disconnected"
+        );
+    }
+
+    #[tokio::test]
+    async fn connect_remote_inference_waits_for_connected_and_surfaces_errors() {
+        let ok_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/tilekit/net/inference/connect"))
+            .and(body_json(json!({ "token": "good-ticket" })))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_string("event: connected\ndata: \"\"\n\n"),
+            )
+            .mount(&ok_server)
+            .await;
+
+        let handle = api_for(&ok_server)
+            .connect_remote_inference("good-ticket")
+            .await
+            .unwrap();
+        handle.abort();
+        let _ = handle.await;
+
+        let err_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/tilekit/net/inference/connect"))
+            .and(body_json(json!({ "token": "bad-ticket" })))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_string(
+                        "event: error\ndata: {\"reason\":\"Failed to parse the ticket\",\"detail\":\"bad\"}\n\n",
+                    ),
+            )
+            .mount(&err_server)
+            .await;
+
+        let err = api_for(&err_server)
+            .connect_remote_inference("bad-ticket")
+            .await
+            .unwrap_err();
+        assert_eq!(err.to_string(), "Failed to parse the ticket: bad");
+
+        let down_server = daemon_answering(
+            "POST",
+            "/v1/tilekit/net/inference/connect",
+            503,
+            json!({ "status": "failed", "reason": "Network not up, please start network" }),
+        )
+        .await;
+        let err = api_for(&down_server)
+            .connect_remote_inference("any")
+            .await
+            .unwrap_err();
+        assert_eq!(err.to_string(), "Network not up, please start network");
     }
 }

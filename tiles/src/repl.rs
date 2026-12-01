@@ -13,7 +13,6 @@ use crate::daemon::daemon_api;
 use crate::daemon::model::{
     get_default_modelfile, model_spec, picked_modelfile, resolve_gguf_path,
 };
-use crate::daemon::net::connect_remote_inference_cli;
 use crate::utils::config::{
     DefaultProvider, LlamaConfig, PY_PORT, REMOTE_BOUND_PORT, get_current_model,
     get_inference_config, get_memory_path, get_model_cache, update_current_model,
@@ -147,7 +146,8 @@ async fn run_model_with_server(
     }
     // If remote inference mode then no need to load or leverage local server
     if let Some(ticket) = run_args.remote.clone() {
-        let remote_events = connect_remote_inference_cli(&ticket).await?;
+        let remote_events =
+            tiles_cli::connect_remote_inference(&daemon_api().await?, &ticket).await?;
         let repl_result = start_repl(&modelfile, run_args, db_conn)
             .await
             .map_err(|e| anyhow!(e));
