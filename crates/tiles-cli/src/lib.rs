@@ -9,8 +9,8 @@ mod input;
 mod sse;
 
 pub use api::{
-    AgentModelInfo, AgentState, AtprotoAccount, DaemonApi, LocalAccount, PromptEvent, Session,
-    Skill,
+    AgentModelInfo, AgentState, AtprotoAccount, DaemonApi, LocalAccount, PromptEvent,
+    RemoteInferenceStatus, Session, Skill,
 };
 pub use atproto::{sign_in, sign_out};
 pub use browser::open_in_browser;
@@ -20,6 +20,10 @@ pub use commands::data::set_data_path;
 pub use commands::ftue::{print_banner, run_ftue};
 pub use commands::link::{create_link, join_link, list_linked_devices, revoke_peer};
 pub use commands::network::{show_network_status, start_network, stop_network, sync_with_peer};
+pub use commands::remote::{
+    connect_remote_inference, disconnect_remote_inference, share_remote_inference,
+    show_remote_inference_status, unshare_remote_inference,
+};
 pub use commands::repl::{
     LoadedSession, load_session_history, render_prompt_event, resume_daemon_session, send_prompt,
     set_reasoning_command, share_session_command, show_session_list, show_skills, show_status,

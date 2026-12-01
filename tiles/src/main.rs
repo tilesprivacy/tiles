@@ -6,12 +6,7 @@ use clap::{Args, CommandFactory, Parser, Subcommand};
 use tiles::{
     core::{self, service},
     daemon::{
-        daemon_api, get_or_set_daemon_port,
-        net::{
-            get_remote_inference_status_cli, share_remote_inference_cli,
-            unshare_remote_inference_cli,
-        },
-        start_cmd, start_server, status_cmd, stop_cmd, web,
+        daemon_api, get_or_set_daemon_port, start_cmd, start_server, status_cmd, stop_cmd, web,
     },
     repl::{self, RunArgs},
     utils::{
@@ -657,17 +652,20 @@ pub async fn main() -> Result<(), Box<dyn Error>> {
         Some(Commands::Sync(SyncCommands::Sync { did })) => {
             tiles_cli::sync_with_peer(&daemon_api().await?, &did).await?;
         }
-        Some(Commands::Sync(SyncCommands::Remote(remote_args))) => match remote_args.command {
-            RemoteCommands::Share => {
-                share_remote_inference_cli().await?;
+        Some(Commands::Sync(SyncCommands::Remote(remote_args))) => {
+            let api = daemon_api().await?;
+            match remote_args.command {
+                RemoteCommands::Share => {
+                    tiles_cli::share_remote_inference(&api).await?;
+                }
+                RemoteCommands::Unshare => {
+                    tiles_cli::unshare_remote_inference(&api).await?;
+                }
+                RemoteCommands::Status => {
+                    tiles_cli::show_remote_inference_status(&api).await?;
+                }
             }
-            RemoteCommands::Unshare => {
-                unshare_remote_inference_cli().await?;
-            }
-            RemoteCommands::Status => {
-                get_remote_inference_status_cli().await?;
-            }
-        },
+        }
         Some(Commands::Accounts(AccountCommandsGroup::At(at_args))) => match at_args.command {
             AtCommands::Login { handle } => {
                 let account = tiles_cli::sign_in(&daemon_api().await?, &handle).await?;
