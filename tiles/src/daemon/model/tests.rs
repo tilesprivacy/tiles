@@ -21,9 +21,10 @@ use wiremock::{
 };
 
 use super::{
-    CLIENT_HEADER, CurrentModel, DownloadState, ModelDownload, Models, Spec, bundled::BUNDLED,
-    default_or_newest, download::with_draft_head, get_default_modelfile, model_router,
-    modelfile_spec,
+    CLIENT_HEADER, CurrentModel, DownloadState, LoadOutcome, ModelDownload, Models, Spec,
+    bundled::BUNDLED, default_or_newest, download::with_draft_head, get_default_modelfile,
+    load_model_on_server, load_request_from_body, model_load_warnings, model_router,
+    modelfile_spec, resolve_load_target,
 };
 use crate::{
     core::agent::pi::from_test_command,
@@ -840,4 +841,121 @@ fn a_downloaded_model_counts_its_gguf_and_draft_head() {
     }
 
     assert_eq!(with_draft_head(&dir.path().join("model-Q4_K_M.gguf")), 8);
+}
+
+#[test]
+fn load_request_accepts_empty_and_rejects_bad_json() {
+    assert!(load_request_from_body(b"").unwrap().modelfile.is_none());
+    assert!(load_request_from_body(b"{}").unwrap().modelfile.is_none());
+    assert_eq!(
+        load_request_from_body(br#"{"modelfile":"FROM org/repo:Q4_K_M"}"#)
+            .unwrap()
+            .modelfile
+            .as_deref(),
+        Some("FROM org/repo:Q4_K_M")
+    );
+    assert!(load_request_from_body(b"{").is_err());
+}
+
+#[test]
+fn resolve_load_target_falls_back_to_default_system_prompt() {
+    let dir = tempdir().unwrap();
+    let modelfiles = dir.path().join("modelfiles");
+    std::fs::create_dir_all(&modelfiles).unwrap();
+    std::fs::write(
+        modelfiles.join("gemma-4-12b-gguf"),
+        "FROM org/default-GGUF:Q4_K_M\nSYSTEM default prompt\n",
+    )
+    .unwrap();
+    let provider = crate::daemon::account::tests::MockProvider {
+        tmp_path: dir.path().to_path_buf(),
+    };
+
+    let custom =
+        resolve_load_target(provider.clone(), None, Some("FROM org/custom-GGUF:Q8_0\n")).unwrap();
+    assert_eq!(custom.repo, "org/custom-GGUF");
+    assert_eq!(custom.quant.as_deref(), Some("Q8_0"));
+    assert_eq!(custom.spec, "org/custom-GGUF:Q8_0");
+    assert_eq!(custom.system_prompt, "default prompt");
+
+    let custom_with_system = resolve_load_target(
+        provider,
+        None,
+        Some("FROM org/custom-GGUF:Q8_0\nSYSTEM custom prompt\n"),
+    )
+    .unwrap();
+    assert_eq!(custom_with_system.system_prompt, "custom prompt");
+}
+
+#[test]
+fn model_load_warnings_extracts_string_list_and_skips_non_strings() {
+    let payload = json!({
+        "message": "Model loaded",
+        "warnings": ["MTP enabled but no MTP GGUF found next to /x/model.gguf."]
+    });
+    assert_eq!(
+        model_load_warnings(&payload),
+        vec!["MTP enabled but no MTP GGUF found next to /x/model.gguf.".to_owned()]
+    );
+    assert!(model_load_warnings(&json!({})).is_empty());
+    assert!(model_load_warnings(&json!({ "warnings": null })).is_empty());
+    assert_eq!(
+        model_load_warnings(&json!({ "warnings": [42, "valid", null] })),
+        vec!["valid".to_owned()]
+    );
+}
+
+#[tokio::test]
+async fn load_model_on_server_maps_ok_warnings_and_non_ok_to_needs_download() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/start"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "message": "Model loaded",
+            "warnings": ["No MTP head found"]
+        })))
+        .mount(&server)
+        .await;
+
+    let outcome = load_model_on_server(
+        &reqwest::Client::new(),
+        &server.uri(),
+        "org/model-GGUF:Q4_K_M",
+        "/tmp/mem",
+        std::path::Path::new("/tmp/model.gguf"),
+        "be helpful",
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        outcome,
+        LoadOutcome::Loaded {
+            model: "org/model-GGUF:Q4_K_M".to_owned(),
+            warnings: vec!["No MTP head found".to_owned()],
+        }
+    );
+
+    let failing_server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/start"))
+        .respond_with(ResponseTemplate::new(500).set_body_string("corrupt gguf"))
+        .mount(&failing_server)
+        .await;
+
+    let outcome = load_model_on_server(
+        &reqwest::Client::new(),
+        &failing_server.uri(),
+        "org/model-GGUF:Q4_K_M",
+        "/tmp/mem",
+        std::path::Path::new("/tmp/model.gguf"),
+        "be helpful",
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        outcome,
+        LoadOutcome::NeedsDownload {
+            model: "org/model-GGUF:Q4_K_M".to_owned(),
+        }
+    );
 }

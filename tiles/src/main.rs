@@ -1,19 +1,17 @@
 // #![warn(clippy::pedantic)]
 
-use std::{env, error::Error};
+use std::{env, error::Error, path::PathBuf};
 
 use clap::{Args, CommandFactory, Parser, Subcommand};
+use serde_json::{Map, Value, json};
 use tiles::{
     core::{self, service},
     daemon::{
         daemon_api, get_or_set_daemon_port, start_cmd, start_server, status_cmd, stop_cmd, web,
     },
-    repl::{self, RunArgs},
-    utils::{
-        config::{LlamaConfig, LoadMode},
-        installer,
-    },
+    utils::{config::LoadMode, installer},
 };
+use tiles_cli::RunOptions;
 
 mod commands;
 
@@ -190,29 +188,8 @@ enum SystemCommands {
     Network(NetworkArgs),
 }
 
-#[derive(Debug, Subcommand)]
-enum TilekitCommands {
-    /// Optimize the SYSTEM prompt in a Modelfile
-    Optimize {
-        /// Path to the Modelfile to optimize
-        modelfile_path: String,
-
-        /// Path to the training data (JSON)
-        #[arg(short, long)]
-        data: Option<String>,
-
-        /// Model to use for optimization (e.g., openai:gpt-4o-mini, ollama:llama3)
-        #[arg(long, default_value = "openai:gpt-4o-mini")]
-        model: String,
-    },
-}
-
 #[derive(Debug, Args)]
 struct RunFlags {
-    /// Max times cli communicates with the model until it gets a proper reply for a user prompt
-    #[arg(short = 'r', long, default_value_t = 10, hide = true)]
-    relay_count: u32,
-
     // Future flags go here:
     // #[arg(long, default_value_t = 6969)]
     // port: u16,
@@ -258,20 +235,33 @@ struct RunFlags {
     remote: Option<String>,
 }
 
-fn llama_config_from_flags(flags: &RunFlags) -> Option<LlamaConfig> {
-    let config = LlamaConfig {
-        context_length: flags.context_length,
-        gpu_layers: flags.gpu_layers,
-        offload_kqv: flags.offload_kqv,
-        batch_size: flags.batch_size,
-        mtp: flags.mtp,
-        n_cpu_moe: flags.n_cpu_moe,
-        flash_attn: flags.flash_attn,
-        load_mode: flags.load_mode,
-        context_checkpoints: None,
-    };
-
-    Some(config)
+fn llama_settings_from_flags(flags: &RunFlags) -> Map<String, Value> {
+    let mut values = Map::new();
+    if let Some(v) = flags.context_length {
+        values.insert("context_length".to_owned(), json!(v));
+    }
+    if let Some(v) = flags.gpu_layers {
+        values.insert("gpu_layers".to_owned(), json!(v));
+    }
+    if let Some(v) = flags.offload_kqv {
+        values.insert("offload_kqv".to_owned(), json!(v));
+    }
+    if let Some(v) = flags.batch_size {
+        values.insert("batch_size".to_owned(), json!(v));
+    }
+    if let Some(v) = flags.mtp {
+        values.insert("mtp".to_owned(), json!(v));
+    }
+    if let Some(v) = flags.n_cpu_moe {
+        values.insert("n_cpu_moe".to_owned(), json!(v));
+    }
+    if let Some(v) = flags.flash_attn {
+        values.insert("flash_attn".to_owned(), json!(v));
+    }
+    if let Some(v) = flags.load_mode {
+        values.insert("load_mode".to_owned(), json!(v));
+    }
+    values
 }
 
 #[derive(Debug, Args)]
@@ -509,11 +499,11 @@ pub async fn main() -> Result<(), Box<dyn Error>> {
     match cli.command {
         None => {
             // Running tiles without subcommand - launch default model with flags
-            let run_args = RunArgs {
+            let options = RunOptions {
                 modelfile_path: None,
-                relay_count: cli.flags.relay_count,
-                llama_config: llama_config_from_flags(&cli.flags),
+                llama_settings: llama_settings_from_flags(&cli.flags),
                 remote: cli.flags.remote,
+                manage_server: !cfg!(debug_assertions),
             };
 
             tiles_cli::print_banner(env!("CARGO_PKG_VERSION"));
@@ -523,12 +513,8 @@ pub async fn main() -> Result<(), Box<dyn Error>> {
                 .inspect_err(|e| eprintln!("Failed to setup Tiles due to {:?}", e))?;
             let _ = commands::try_app_update().await;
 
-            // Re-open storage after FTUE in case onboarding selected a custom data directory
-            let db_conn = core::init()?;
-            core::init_account(&db_conn)
-                .inspect_err(|e| eprintln!("Tiles core init failed due to {:?}", e))?;
             if !cli.flags.no_repl {
-                repl::run(run_args, &db_conn)
+                tiles_cli::run(&api, options)
                     .await
                     .inspect_err(|e| eprintln!("Tiles failed to run due to {:?}", e))?;
             }
@@ -537,11 +523,11 @@ pub async fn main() -> Result<(), Box<dyn Error>> {
             modelfile_path,
             flags,
         })) => {
-            let run_args = RunArgs {
-                modelfile_path,
-                relay_count: flags.relay_count,
-                llama_config: llama_config_from_flags(&flags),
+            let options = RunOptions {
+                modelfile_path: modelfile_path.map(PathBuf::from),
+                llama_settings: llama_settings_from_flags(&flags),
                 remote: flags.remote,
+                manage_server: !cfg!(debug_assertions),
             };
             tiles_cli::print_banner(env!("CARGO_PKG_VERSION"));
             let api = daemon_api().await?;
@@ -549,11 +535,7 @@ pub async fn main() -> Result<(), Box<dyn Error>> {
                 .await
                 .inspect_err(|e| eprintln!("Failed to setup Tiles due to {:?}", e))?;
 
-            // Re-open storage after FTUE in case onboarding selected a custom data directory
-            let db_conn = core::init()?;
-            core::init_account(&db_conn)
-                .inspect_err(|e| eprintln!("Tiles core init failed due to {:?}", e))?;
-            repl::run(run_args, &db_conn)
+            tiles_cli::run(&api, options)
                 .await
                 .inspect_err(|e| eprintln!("Tiles failed to run due to {:?}", e))?;
         }

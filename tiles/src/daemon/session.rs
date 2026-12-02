@@ -30,7 +30,7 @@ use crate::{
         ApiJson, ApiResponse, AppError, AppState,
         agent::{agent_start_params_from_modelfile, get_agent_start_params},
     },
-    utils::config::PY_PORT,
+    utils::config::{PY_PORT, REMOTE_BOUND_PORT},
 };
 
 #[derive(Serialize)]
@@ -51,6 +51,9 @@ struct NewSessionRequest {
     /// The text of a Modelfile. The chat runs on its model and system prompt
     /// instead of the picked model's
     modelfile: Option<String>,
+    /// Route Pi to the remote inference proxy port instead of the local server
+    #[serde(default)]
+    remote: bool,
 }
 
 #[derive(Deserialize)]
@@ -58,6 +61,13 @@ struct ResumeRequest {
     session_id: String,
     /// As in [`NewSessionRequest`]
     modelfile: Option<String>,
+    /// As in [`NewSessionRequest`]
+    #[serde(default)]
+    remote: bool,
+}
+
+fn target_port(remote: bool) -> u32 {
+    if remote { REMOTE_BOUND_PORT } else { PY_PORT }
 }
 
 // the account and the model come from the daemon, so clients that still send
@@ -98,12 +108,13 @@ async fn create_session(
         .as_deref()
         .map(agent_start_params_from_modelfile)
         .transpose()?;
-    do_create_session(
+    do_create_session_on_port(
         state,
         pi::new,
         DefaultProvider,
         get_current_model,
         from_modelfile,
+        target_port(request.remote),
     )
     .await
 }
@@ -119,12 +130,32 @@ fn new_session_request_from_body(body: &[u8]) -> Result<NewSessionRequest, AppEr
     })
 }
 
+#[cfg(test)]
 async fn do_create_session(
     state: Arc<AppState>,
     create_agent_fn: CreateNewAgentFn,
     provider: impl ConfigProvider + Clone,
     picked: impl FnOnce() -> Option<String>,
     from_modelfile: Option<(String, String)>,
+) -> Result<impl IntoResponse, AppError> {
+    do_create_session_on_port(
+        state,
+        create_agent_fn,
+        provider,
+        picked,
+        from_modelfile,
+        PY_PORT,
+    )
+    .await
+}
+
+async fn do_create_session_on_port(
+    state: Arc<AppState>,
+    create_agent_fn: CreateNewAgentFn,
+    provider: impl ConfigProvider + Clone,
+    picked: impl FnOnce() -> Option<String>,
+    from_modelfile: Option<(String, String)>,
+    port: u32,
 ) -> Result<impl IntoResponse, AppError> {
     let mut agent = state.agent.lock().await;
     let id = start_pi_session(
@@ -134,6 +165,7 @@ async fn do_create_session(
         provider,
         picked(),
         from_modelfile,
+        port,
     )
     .await?;
     // a new chat ends the old one Pi went on with
@@ -152,34 +184,37 @@ async fn start_pi_session(
     provider: impl ConfigProvider + Clone,
     picked: Option<String>,
     from_modelfile: Option<(String, String)>,
+    port: u32,
 ) -> Result<String, AppError> {
     let running = state
         .agent_model
         .lock()
         .expect("Failed to get agent_model lock")
         .clone();
+    let port_changed = agent.as_ref().is_some_and(|pi| pi.port != port);
     let params = match from_modelfile {
         Some(params) => Some(params),
-        // keep a running agent whose model isn't known
-        None if agent.is_none() || running.is_some() => {
+        // keep a running agent whose model isn't known, unless its port changed
+        None if agent.is_none() || running.is_some() || port_changed => {
             Some(get_agent_start_params(provider.clone(), picked)?)
         }
         None => None,
     };
-    // Pi takes its model and system prompt when it starts, so another of either
-    // restarts it with the next chat
+    // pi takes its model, system prompt and inference port when it starts
     if let (Some(pi), Some((model, system_prompt))) = (agent.as_ref(), &params)
-        && (running.as_ref() != Some(model) || pi.system_prompt != *system_prompt)
+        && (running.as_ref() != Some(model)
+            || pi.system_prompt != *system_prompt
+            || pi.port != port)
         && let Some(mut old) = agent.take()
     {
-        log::info!("Restarting Pi for {model}");
+        log::info!("Restarting Pi for {model} on port {port}");
         let _ = old.process.kill().await;
     }
     if agent.is_some() {
         log::info!("Pi session already there, create a new session..");
         // a context window changed since Pi started reaches it here
         if let Some(model) = &running
-            && let Err(err) = pi::write_models_json(provider, model, PY_PORT)
+            && let Err(err) = pi::write_models_json(provider, model, port)
         {
             log::warn!("Couldn't update Pi's models.json: {err:#}");
         }
@@ -200,7 +235,7 @@ async fn start_pi_session(
         let (modelname, system_prompt) = params.ok_or_else(|| {
             AppError::InternalServerError("No model to start the agent with".to_owned())
         })?;
-        let pi_agent = create_agent_fn(&modelname, &system_prompt, PY_PORT)
+        let pi_agent = create_agent_fn(&modelname, &system_prompt, port)
             .map_err(|e| AppError::InternalServerError(e.to_string()))?;
         *agent = Some(pi_agent);
         *state
@@ -236,24 +271,50 @@ async fn resume_session(
         .as_deref()
         .map(agent_start_params_from_modelfile)
         .transpose()?;
-    do_resume_session(
+    do_resume_session_on_port(
         state,
         pi::new,
         DefaultProvider,
         get_current_model,
         from_modelfile,
+        target_port(resume.remote),
         resume.session_id,
         history,
     )
     .await
 }
 
+#[cfg(test)]
 async fn do_resume_session(
     state: Arc<AppState>,
     create_agent_fn: CreateNewAgentFn,
     provider: impl ConfigProvider + Clone,
     picked: impl FnOnce() -> Option<String>,
     from_modelfile: Option<(String, String)>,
+    chat: String,
+    history: String,
+) -> Result<impl IntoResponse, AppError> {
+    do_resume_session_on_port(
+        state,
+        create_agent_fn,
+        provider,
+        picked,
+        from_modelfile,
+        PY_PORT,
+        chat,
+        history,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn do_resume_session_on_port(
+    state: Arc<AppState>,
+    create_agent_fn: CreateNewAgentFn,
+    provider: impl ConfigProvider + Clone,
+    picked: impl FnOnce() -> Option<String>,
+    from_modelfile: Option<(String, String)>,
+    port: u32,
     chat: String,
     history: String,
 ) -> Result<impl IntoResponse, AppError> {
@@ -269,6 +330,7 @@ async fn do_resume_session(
         provider,
         picked(),
         from_modelfile,
+        port,
     )
     .await?;
     *state.resumed_chat.lock().expect("resumed chat lock") = Some(ResumedChat {
@@ -807,10 +869,15 @@ printf '%s\n' '{"type":"response","id":"'"$id"'","command":"get_state","success"
         assert!(body.contains("Invalid Modelfile"), "{body}");
     }
 
-    // like `pi::new`, the agent remembers the system prompt it was started with
-    fn create_test_agent(_: &str, system_prompt: &str, _: u32) -> Result<PiAgent, anyhow::Error> {
+    // like `pi::new`, the agent remembers the system prompt and port it was started with
+    fn create_test_agent(
+        _: &str,
+        system_prompt: &str,
+        port: u32,
+    ) -> Result<PiAgent, anyhow::Error> {
         let mut agent = created_test_agent()?;
         agent.system_prompt = system_prompt.to_owned();
+        agent.port = port;
         Ok(agent)
     }
 
@@ -1127,5 +1194,43 @@ printf '{{"type": "response", "id": "'"$id"'", "command": "get_state", "success"
         .await;
         assert!(res.is_ok());
         assert!(state.resumed_chat.lock().unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn switching_between_local_and_remote_ports_restarts_the_agent() {
+        let state = Arc::new(AppState {
+            agent: AsyncMutex::new(Some(running_pi_started_with("be brief"))),
+            agent_model: Mutex::new(Some("llama3.2".to_owned())),
+            ..AppState::for_tests()
+        });
+        let provider = MockProvider {
+            tmp_path: tempdir().unwrap().path().to_path_buf(),
+        };
+        let from_modelfile = Some(("llama3.2".to_owned(), "be brief".to_owned()));
+
+        // running agent is on local port; requesting the remote port restarts it
+        let res = do_create_session_on_port(
+            state.clone(),
+            create_test_agent,
+            provider,
+            || None,
+            from_modelfile,
+            REMOTE_BOUND_PORT,
+        )
+        .await;
+
+        assert_eq!(session_id_in(res).await, "session_id");
+        let agent = state.agent.lock().await;
+        assert_eq!(agent.as_ref().unwrap().port, REMOTE_BOUND_PORT);
+    }
+
+    #[test]
+    fn new_session_request_defaults_remote_to_false_and_parses_true() {
+        let default_req = new_session_request_from_body(b"").unwrap();
+        assert!(!default_req.remote);
+
+        let remote_req = new_session_request_from_body(br#"{"remote":true}"#).unwrap();
+        assert!(remote_req.remote);
+        assert!(remote_req.modelfile.is_none());
     }
 }

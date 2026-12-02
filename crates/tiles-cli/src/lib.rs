@@ -9,8 +9,8 @@ mod input;
 mod sse;
 
 pub use api::{
-    AgentModelInfo, AgentState, AtprotoAccount, DaemonApi, LocalAccount, PromptEvent,
-    RemoteInferenceStatus, Session, Skill,
+    AgentModelInfo, AgentState, AtprotoAccount, DaemonApi, LocalAccount, ModelLoadOutcome,
+    PromptEvent, RemoteInferenceStatus, Session, Skill,
 };
 pub use atproto::{sign_in, sign_out};
 pub use browser::open_in_browser;
@@ -25,11 +25,12 @@ pub use commands::remote::{
     show_remote_inference_status, unshare_remote_inference,
 };
 pub use commands::repl::{
-    LoadedSession, load_session_history, render_prompt_event, resume_daemon_session, send_prompt,
+    load_session_history, render_prompt_event, resume_daemon_session, send_prompt,
     set_reasoning_command, share_session_command, show_session_list, show_skills, show_status,
     start_new_session,
 };
+pub use commands::run::{RunOptions, run};
 pub use commands::server::{set_server_daemon, start_server, stop_server};
 pub use commands::ui::open_web_ui;
 pub use input::{InputType, TilesHinter, create_line_editor, handle_input};
-pub use sse::{take_events, take_raw_events, take_raw_events_bytes};
+pub use sse::{take_events_bytes, take_raw_events_bytes};

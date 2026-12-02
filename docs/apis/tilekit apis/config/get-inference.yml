@@ -1,0 +1,21 @@
+info:
+  name: get-inference
+  type: http
+  seq: 4
+
+http:
+  method: GET
+  url: "{{tilekit_base_url}}/config/inference"
+  auth: inherit
+
+settings:
+  encodeUrl: true
+  timeout: 0
+  followRedirects: true
+  maxRedirects: 5
+  forwardAuthorizationHeader: false
+
+docs:
+  content: |-
+    Returns whether the inference server is configured to keep running as a background daemon (`[inference] daemon` in `config.toml`).
+  type: text/markdown

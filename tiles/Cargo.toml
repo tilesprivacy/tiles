@@ -15,7 +15,6 @@ anyhow = "1.0"
 tokio = { version = "1" , features = ["macros", "process", "rt-multi-thread", "io-util", "signal", "sync", "time", "fs"]}
 owo-colors = "4"
 futures-util = "0.3"
-indicatif = "0.17"
 toml = "1.0.3"
 semver = "1.0"
 tokio-rusqlite = { version = "0.8.0", features = ["bundled-sqlcipher-vendored-openssl"] }
@@ -37,7 +36,6 @@ atrium-identity = "0.1.9"
 hickory-resolver = "0.26.3"
 atrium-common = "0.1.4"
 atrium-api = "0.25.8"
-ctrlc = "3.5.2"
 dialog-ucan = { git = "https://github.com/dialog-db/dialog-db", tag = "tonk-2026-09-25.2", package = "dialog-ucan-core"}
 dialog-credentials = { git = "https://github.com/dialog-db/dialog-db", tag = "tonk-2026-09-25.2", package = "dialog-credentials"}
 chacha20poly1305 = { version = "0.10" }
