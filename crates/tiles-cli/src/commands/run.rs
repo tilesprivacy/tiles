@@ -58,18 +58,34 @@ pub async fn run(api: &DaemonApi, options: RunOptions) -> Result<()> {
         return result;
     }
 
-    if options.manage_server
-        && let Err(err) = api.start_server().await
-    {
-        eprintln!("Failed to start inference server: {err}");
-    }
+    let server_started = if options.manage_server {
+        match api.start_server().await {
+            Ok(_) => true,
+            Err(err) => {
+                eprintln!("Failed to start inference server: {err}");
+                false
+            }
+        }
+    } else {
+        false
+    };
 
     if let Err(err) = offer_gpu_engine(api).await {
         log::warn!("Couldn't offer the GPU engine: {err:#}");
     }
 
-    ensure_model_loaded(api, modelfile_text.as_deref()).await?;
-    run_repl(api, modelfile_text.as_deref(), false, options.manage_server).await
+    if let Err(err) = ensure_model_loaded(api, modelfile_text.as_deref()).await {
+        if server_started {
+            stop_managed_server(api).await;
+        }
+        return Err(err);
+    }
+
+    let result = run_repl(api, modelfile_text.as_deref(), false, options.manage_server).await;
+    if result.is_err() && server_started {
+        stop_managed_server(api).await;
+    }
+    result
 }
 
 /// Loads the model in the local inference server, downloading and retrying if missing
@@ -354,14 +370,18 @@ async fn exit_repl(api: &DaemonApi, manage_server: bool) {
     println!("Exiting interactive mode");
 
     if manage_server {
-        match api.fetch_inference_daemon().await {
-            Ok(false) => match api.stop_server().await {
-                Ok(state) => println!("{state}"),
-                Err(err) => log::warn!("Couldn't stop inference server: {err:#}"),
-            },
-            Ok(true) => {}
-            Err(err) => log::warn!("Couldn't check inference daemon setting: {err:#}"),
-        }
+        stop_managed_server(api).await;
+    }
+}
+
+async fn stop_managed_server(api: &DaemonApi) {
+    match api.fetch_inference_daemon().await {
+        Ok(false) => match api.stop_server().await {
+            Ok(state) => println!("{state}"),
+            Err(err) => log::warn!("Couldn't stop inference server: {err:#}"),
+        },
+        Ok(true) => {}
+        Err(err) => log::warn!("Couldn't check inference daemon setting: {err:#}"),
     }
 }
 

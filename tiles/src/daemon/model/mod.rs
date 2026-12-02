@@ -658,7 +658,10 @@ async fn load_model_on_server(
 
 /// Loads the picked or supplied model into the local inference server.
 /// Answers with `needs_download` when the GGUF is missing or fails to load.
-async fn load_model(body: Bytes) -> Result<impl IntoResponse, AppError> {
+async fn load_model(
+    State(state): State<Arc<AppState>>,
+    body: Bytes,
+) -> Result<impl IntoResponse, AppError> {
     let request = load_request_from_body(&body)?;
     let target = resolve_load_target(
         DefaultProvider,
@@ -697,6 +700,11 @@ async fn load_model(body: Bytes) -> Result<impl IntoResponse, AppError> {
 
     let memory_path = get_memory_path().map_err(|err| {
         AppError::InternalServerError(format!("Couldn't read memory path: {err}"))
+    })?;
+
+    // hold the agent lock so a model load never cuts off a streaming reply
+    let _agent = state.agent.try_lock().map_err(|_| {
+        AppError::Conflict("A reply is still streaming, wait for it to finish".to_owned())
     })?;
 
     let outcome = load_model_on_server(
