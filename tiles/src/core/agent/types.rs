@@ -1,10 +1,10 @@
 //! Types we use for Agent communication
 
+use crate::utils::modelfile::Role;
 use anyhow::anyhow;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use std::str::FromStr;
-use tilekit::modelfile::Role;
 
 //TODO: Change this into harness agnostic types in the names
 
@@ -16,11 +16,11 @@ pub enum PiResponse {
     #[serde(rename = "agent_start")]
     AgentStart,
     #[serde(rename = "message_update")]
-    MessageUpdate(PiMessageUpdate),
+    MessageUpdate,
     #[serde(rename = "agent_end")]
     AgentEnd(PiAgentEndEvent),
     #[serde(rename = "turn_end")]
-    TurnEnd(PiTurnEndEvent),
+    TurnEnd,
     #[serde(rename = "agent_settled")]
     AgentSettled,
     #[serde(rename = "turn_start")]
@@ -64,9 +64,9 @@ impl PiResponse {
         match self {
             PiResponse::Response(_) => "response",
             PiResponse::AgentStart => "agent_start",
-            PiResponse::MessageUpdate(_) => "message_update",
+            PiResponse::MessageUpdate => "message_update",
             PiResponse::AgentEnd(_) => "agent_end",
-            PiResponse::TurnEnd(_) => "turn_end",
+            PiResponse::TurnEnd => "turn_end",
             PiResponse::AgentSettled => "agent_settled",
             PiResponse::Unknown => "unknown",
             PiResponse::TurnStart => "turn_start",
@@ -129,45 +129,6 @@ pub struct CompactionSettings {
     pub enabled: bool,
 }
 #[derive(Serialize, Deserialize, Debug)]
-pub struct PiMessageUpdate {
-    #[serde(rename = "assistantMessageEvent")]
-    pub assistant_message_event: PiAsstTextMsg,
-}
-
-#[derive(Serialize, Deserialize, Debug)]
-pub struct PiAsstTextMsg {
-    pub r#type: AsstMsgEventType,
-    pub delta: Option<String>,
-}
-
-#[derive(Serialize, Deserialize, Debug)]
-pub enum AsstMsgEventType {
-    #[serde(rename = "start")]
-    Start,
-    #[serde(rename = "text_start")]
-    TextStart,
-    #[serde(rename = "text_delta")]
-    TextDelta,
-    #[serde(rename = "text_end")]
-    TextEnd,
-    #[serde(rename = "thinking_start")]
-    ThinkingStart,
-    #[serde(rename = "thinking_delta")]
-    ThinkingDelta,
-    #[serde(rename = "thinking_end")]
-    ThinkingEnd,
-    #[serde(rename = "toolcall_start")]
-    ToolcallStart,
-    #[serde(rename = "toolcall_delta")]
-    ToolcallDelta,
-    #[serde(rename = "toolcall_end")]
-    ToolcallEnd,
-    #[serde(rename = "done")]
-    Done,
-    #[serde(rename = "error")]
-    Error,
-}
-#[derive(Serialize, Deserialize, Debug)]
 pub struct PiResponseMessage {
     pub id: Option<String>,
     pub command: CommandType,
@@ -177,22 +138,8 @@ pub struct PiResponseMessage {
 }
 #[derive(Deserialize, Serialize, Debug, PartialEq)]
 pub enum CommandType {
-    #[serde(rename = "status")]
-    Status,
-    #[serde(rename = "share")]
-    Share,
-    #[serde(rename = "sessions")]
-    Sessions,
-    #[serde(rename = "resume")]
-    Resume,
-    #[serde(rename = "reasoning")]
-    Reasoning,
     #[serde(rename = "set_thinking_level")]
     SetThinkingLevel,
-    #[serde(rename = "abort")]
-    Abort,
-    #[serde(rename = "skills")]
-    Skills,
     #[serde(rename = "get_commands")]
     GetCommands,
     #[serde(rename = "get_state")]
@@ -204,28 +151,11 @@ pub enum CommandType {
     #[serde(other)]
     Unknown,
 }
-#[derive(Serialize, Deserialize, Debug)]
-pub struct Commands {
-    pub name: String,
-    pub description: String,
-    pub source: String,
-}
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct Skill {
     pub name: String,
     pub description: String,
-}
-
-#[derive(Serialize, Deserialize, Debug)]
-pub struct PiTurnEndEvent {
-    message: PiTurnEndEventMsg,
-}
-
-#[derive(Serialize, Deserialize, Debug)]
-pub struct PiTurnEndEventMsg {
-    role: String,
-    content: Vec<PiMsgContent>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]

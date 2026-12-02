@@ -2,7 +2,6 @@
 
 mod bundled;
 mod download;
-mod model_fetch;
 #[cfg(test)]
 mod tests;
 
@@ -12,12 +11,14 @@ use std::{
     fmt,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
-    time::SystemTime,
+    time::{Duration, SystemTime},
 };
 
+use crate::utils::modelfile::{self, Modelfile, split_model_spec};
 use anyhow::{Context, anyhow, bail};
 use axum::{
     Router,
+    body::Bytes,
     extract::{Query, State},
     http::HeaderMap,
     response::{
@@ -27,16 +28,14 @@ use axum::{
     routing::{get, post},
 };
 use futures_util::future::join_all;
-use serde::Deserialize;
-use serde_json::json;
-use tilekit::modelfile::{Modelfile, split_model_spec};
+use reqwest::{Client, StatusCode};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, error::Category, json};
 use tokio::sync::broadcast::{self, error::RecvError};
 
 pub use bundled::{get_default_modelfile, picked_modelfile};
 pub use download::{DownloadState, ModelChange, ModelDownload};
 pub(crate) use download::{free_space, gb, resolve_gguf_path};
-pub use model_fetch::pull;
-pub(crate) use model_fetch::{download_bar, finish_bar, response_data};
 
 use crate::{
     core::{
@@ -46,7 +45,8 @@ use crate::{
     daemon::{ApiJson, ApiResponse, AppError, AppState},
     utils::{
         config::{
-            ConfigProvider, DefaultProvider, get_current_model, get_or_create_model_download_path,
+            ConfigProvider, DefaultProvider, ModelCacheError, PY_PORT, get_current_model,
+            get_memory_path, get_model_cache, get_or_create_model_download_path,
             update_current_model,
         },
         hf_model_downloader::{DEFAULT_QUANT, Hub},
@@ -69,6 +69,7 @@ pub fn model_router() -> Router<Arc<AppState>> {
         .route("/v1/tilekit/model/download", get(progress).post(start))
         .route("/v1/tilekit/model/download/pause", post(pause))
         .route("/v1/tilekit/model/select", post(select))
+        .route("/v1/tilekit/model/load", post(load_model))
         .route("/v1/tilekit/model/delete", post(delete))
 }
 
@@ -282,7 +283,7 @@ fn default_or_newest(default: Option<&Spec>, downloaded: Vec<(Spec, SystemTime)>
 
 fn modelfile_spec(path: &Path) -> anyhow::Result<Spec> {
     let modelfile =
-        tilekit::modelfile::parse_from_file(&path.to_string_lossy()).map_err(anyhow::Error::msg)?;
+        modelfile::parse_from_file(&path.to_string_lossy()).map_err(anyhow::Error::msg)?;
     let repo = modelfile
         .from
         .with_context(|| format!("{} has no FROM", path.display()))?;
@@ -511,4 +512,218 @@ async fn progress(
     }
     let download = state.models.get(follow.model.as_deref())?;
     Ok(Sse::new(download.events(follow.pause_on_close)).keep_alive(KeepAlive::default()))
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct LoadModelRequest {
+    /// Raw Modelfile text; when omitted, uses the picked model's Modelfile or the default
+    modelfile: Option<String>,
+}
+
+#[derive(Debug, Serialize, PartialEq, Eq)]
+#[serde(tag = "state", rename_all = "snake_case")]
+enum LoadOutcome {
+    Loaded {
+        model: String,
+        warnings: Vec<String>,
+    },
+    NeedsDownload {
+        model: String,
+    },
+}
+
+struct ResolvedLoadTarget {
+    repo: String,
+    quant: Option<String>,
+    spec: String,
+    system_prompt: String,
+}
+
+fn load_request_from_body(body: &[u8]) -> Result<LoadModelRequest, AppError> {
+    if body.trim_ascii().is_empty() {
+        return Ok(LoadModelRequest::default());
+    }
+    serde_json::from_slice(body).map_err(|err| match err.classify() {
+        Category::Data => AppError::CannotProcess(err.to_string()),
+        _ => AppError::BadRequest(err.to_string()),
+    })
+}
+
+fn resolve_load_target(
+    provider: impl ConfigProvider,
+    picked: Option<String>,
+    modelfile_text: Option<&str>,
+) -> Result<ResolvedLoadTarget, AppError> {
+    let (modelfile, default_system) = if let Some(text) = modelfile_text {
+        let modelfile = modelfile::parse(text)
+            .map_err(|err| AppError::BadRequest(format!("Invalid Modelfile: {err}")))?;
+        let default_system = get_default_modelfile(provider)
+            .ok()
+            .and_then(|path| modelfile::parse_from_file(&path.to_string_lossy()).ok())
+            .and_then(|mf| mf.system);
+        (modelfile, default_system)
+    } else {
+        let default_path =
+            get_default_modelfile(provider).map_err(|err| AppError::NotFound(err.to_string()))?;
+        let default_modelfile = modelfile::parse_from_file(&default_path.to_string_lossy())
+            .map_err(|err| {
+                AppError::InternalServerError(format!("Invalid default Modelfile: {err}"))
+            })?;
+        let picked_path = default_path
+            .parent()
+            .and_then(|dir| picked_modelfile(dir, picked.as_deref()?));
+        let modelfile = match picked_path {
+            Some(path) => modelfile::parse_from_file(&path.to_string_lossy()).map_err(|err| {
+                AppError::InternalServerError(format!(
+                    "Invalid Modelfile for the picked model: {err}"
+                ))
+            })?,
+            None => default_modelfile.clone(),
+        };
+        (modelfile, default_modelfile.system)
+    };
+
+    let repo = modelfile.from.clone().ok_or_else(|| {
+        AppError::BadRequest("Invalid Modelfile: missing FROM instruction".to_owned())
+    })?;
+    let spec = model_spec(&modelfile)
+        .map_err(|err| AppError::BadRequest(format!("Invalid Modelfile: {err}")))?;
+    let system_prompt = modelfile.system.or(default_system).unwrap_or_default();
+
+    Ok(ResolvedLoadTarget {
+        repo,
+        quant: modelfile.quant,
+        spec,
+        system_prompt,
+    })
+}
+
+/// Extracts warnings returned by the inference server when loading a model
+fn model_load_warnings(payload: &Value) -> Vec<String> {
+    payload
+        .get("warnings")
+        .and_then(Value::as_array)
+        .map(|warnings| {
+            warnings
+                .iter()
+                .filter_map(|w| w.as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+// slightly above the python server's 600s wait_until_ready limit
+const MODEL_LOAD_TIMEOUT: Duration = Duration::from_secs(610);
+
+async fn load_model_on_server(
+    client: &Client,
+    server_base_url: &str,
+    spec: &str,
+    memory_path: &str,
+    gguf_path: &Path,
+    system_prompt: &str,
+) -> Result<LoadOutcome, AppError> {
+    let body = json!({
+        "model": spec,
+        "memory_path": memory_path,
+        "model_cache_path": gguf_path,
+        "system_prompt": system_prompt,
+    });
+    let res = client
+        .post(format!("{server_base_url}/start"))
+        .timeout(MODEL_LOAD_TIMEOUT)
+        .json(&body)
+        .send()
+        .await
+        .map_err(|err| {
+            AppError::ServiceUnavailable(format!("Could not reach the inference server: {err}"))
+        })?;
+    if res.status() == StatusCode::OK {
+        let payload: Value = res.json().await.map_err(|err| {
+            AppError::InternalServerError(format!(
+                "Inference server didn't answer in JSON while loading {spec}: {err}"
+            ))
+        })?;
+        return Ok(LoadOutcome::Loaded {
+            model: spec.to_owned(),
+            warnings: model_load_warnings(&payload),
+        });
+    }
+    log::warn!(
+        "Inference server failed to load {spec} (status {}); marking for download",
+        res.status()
+    );
+    Ok(LoadOutcome::NeedsDownload {
+        model: spec.to_owned(),
+    })
+}
+
+/// Loads the picked or supplied model into the local inference server.
+/// Answers with `needs_download` when the GGUF is missing or fails to load.
+async fn load_model(
+    State(state): State<Arc<AppState>>,
+    body: Bytes,
+) -> Result<impl IntoResponse, AppError> {
+    let request = load_request_from_body(&body)?;
+    let target = resolve_load_target(
+        DefaultProvider,
+        get_current_model(),
+        request.modelfile.as_deref(),
+    )?;
+
+    let cache_dir = match get_model_cache(&target.repo) {
+        Ok(dir) => dir,
+        Err(err) => match err.downcast_ref::<ModelCacheError>() {
+            Some(ModelCacheError::InvalidSpec) => {
+                return Err(AppError::BadRequest(err.to_string()));
+            }
+            Some(ModelCacheError::NotCached) => {
+                return Ok(ApiResponse::success(LoadOutcome::NeedsDownload {
+                    model: target.spec,
+                }));
+            }
+            None => {
+                return Err(AppError::InternalServerError(format!(
+                    "Couldn't check model cache: {err}"
+                )));
+            }
+        },
+    };
+
+    let gguf_path = match resolve_gguf_path(&cache_dir, target.quant.as_deref()) {
+        Ok(path) => path,
+        Err(err) => {
+            log::warn!("Failed to resolve GGUF for {}: {err}", target.spec);
+            return Ok(ApiResponse::success(LoadOutcome::NeedsDownload {
+                model: target.spec,
+            }));
+        }
+    };
+
+    let memory_path = get_memory_path().map_err(|err| {
+        AppError::InternalServerError(format!("Couldn't read memory path: {err}"))
+    })?;
+
+    // hold the agent lock so a model load never cuts off a streaming reply
+    let _agent = state.agent.try_lock().map_err(|_| {
+        AppError::Conflict("A reply is still streaming, wait for it to finish".to_owned())
+    })?;
+
+    let outcome = load_model_on_server(
+        &Client::new(),
+        &format!("http://127.0.0.1:{PY_PORT}"),
+        &target.spec,
+        &memory_path,
+        &gguf_path,
+        &target.system_prompt,
+    )
+    .await?;
+
+    if matches!(outcome, LoadOutcome::Loaded { .. })
+        && let Err(err) = update_current_model(&target.spec)
+    {
+        log::warn!("Couldn't update current model in config.toml: {err:#}");
+    }
+
+    Ok(ApiResponse::success(outcome))
 }

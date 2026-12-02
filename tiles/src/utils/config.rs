@@ -108,18 +108,6 @@ impl LlamaConfig {
             .or(Some(DEFAULT_CONTEXT_CHECKPOINTS));
         self
     }
-
-    pub fn is_empty(&self) -> bool {
-        self.context_length.is_none()
-            && self.gpu_layers.is_none()
-            && self.offload_kqv.is_none()
-            && self.batch_size.is_none()
-            && self.mtp.is_none()
-            && self.n_cpu_moe.is_none()
-            && self.flash_attn.is_none()
-            && self.load_mode.is_none()
-            && self.context_checkpoints.is_none()
-    }
 }
 
 #[derive(Serialize, Deserialize, Debug, Default)]
@@ -343,25 +331,6 @@ pub fn get_memory_path() -> Result<String> {
         .ok_or_else(|| anyhow!("failed to convert path to str"))
 }
 
-pub fn get_default_memory_path() -> Result<PathBuf> {
-    let tiles_data_dir = DefaultProvider.get_data_dir()?;
-    let memory_path = tiles_data_dir.join("memory");
-    Ok(memory_path)
-}
-
-pub fn create_default_memory_folder() -> Result<PathBuf> {
-    let memory_path = get_default_memory_path()?;
-    fs::create_dir_all(&memory_path).context("Failed to create tiles user data directory")?;
-    Ok(memory_path)
-}
-
-pub fn is_memory_model(modelname: &str) -> bool {
-    if modelname.contains("mem") {
-        return true;
-    }
-    false
-}
-
 fn set_user_data_path_with_provider<P: ConfigProvider>(
     _provider: &P,
     path: &str,
@@ -494,7 +463,7 @@ impl std::fmt::Display for ModelCacheError {
 impl std::error::Error for ModelCacheError {}
 
 pub fn get_model_cache(model_name: &str) -> Result<PathBuf> {
-    let (repo, _quant) = tilekit::modelfile::split_model_spec(model_name);
+    let (repo, _quant) = crate::utils::modelfile::split_model_spec(model_name);
     let hf_model_dir = if repo.contains("/") {
         let model_spec_parts = repo.split("/").collect::<Vec<&str>>();
         format!("models--{}--{}", model_spec_parts[0], model_spec_parts[1])
@@ -634,33 +603,6 @@ fn create_pi_provider_config_with_context(
     serde_json::to_string(&config).map_err(Into::<anyhow::Error>::into)
 }
 
-#[allow(dead_code)]
-fn try_update_pi_provider_model(config: &str, model_name: &str) -> Result<String> {
-    let mut pi_model_config: PiModelConfig = serde_json::from_str(config)?;
-    let mut tiles_provider_config: PiProviderConfig = pi_model_config
-        .providers
-        .get("tiles")
-        .expect("Expected tiles key in under provider in models.json")
-        .clone();
-
-    if tiles_provider_config.models[0].id != model_name {
-        let context_window = get_pi_context_window();
-        let max_tokens = context_window.unwrap_or(MAX_TOKENS);
-        tiles_provider_config.models = vec![PiProviderModelConfig {
-            id: model_name.to_owned(),
-            reasoning: true,
-            context_window,
-            max_tokens: Some(max_tokens),
-        }];
-        let mut provider: HashMap<String, PiProviderConfig> = HashMap::new();
-        provider.insert("tiles".to_owned(), tiles_provider_config);
-        pi_model_config.providers = provider;
-        serde_json::to_string(&pi_model_config).map_err(Into::<anyhow::Error>::into)
-    } else {
-        Ok(config.to_owned())
-    }
-}
-
 pub fn get_inference_config() -> Result<Option<InferenceConfig>> {
     let root_config = get_or_create_root_config()?;
     Ok(root_config.inference)
@@ -706,25 +648,6 @@ pub fn get_config_json() -> Result<serde_json::Value> {
     let mut config = serde_json::to_value(root_config)?;
     config["llama_server_args"] = json!(llama_server_args);
     Ok(config)
-}
-
-pub fn update_llama_config(config: &LlamaConfig) -> Result<()> {
-    let mut root_config = get_or_create_root_config()?;
-    let mut llama_config = root_config.llama.unwrap_or_default();
-
-    llama_config.context_length = config.context_length.or(llama_config.context_length);
-    llama_config.gpu_layers = config.gpu_layers.or(llama_config.gpu_layers);
-    llama_config.offload_kqv = config.offload_kqv.or(llama_config.offload_kqv);
-    llama_config.batch_size = config.batch_size.or(llama_config.batch_size);
-    llama_config.mtp = config.mtp.or(llama_config.mtp);
-    llama_config.n_cpu_moe = config.n_cpu_moe.or(llama_config.n_cpu_moe);
-    llama_config.flash_attn = config.flash_attn.or(llama_config.flash_attn);
-    llama_config.load_mode = config.load_mode.or(llama_config.load_mode);
-    llama_config.context_checkpoints = config
-        .context_checkpoints
-        .or(llama_config.context_checkpoints);
-    root_config.llama = Some(llama_config.with_defaults());
-    save_root_config(&root_config)
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -1406,56 +1329,6 @@ mod tests {
 
         assert_eq!(model["contextWindow"], 2_048);
         assert_eq!(model["maxTokens"], 2_048);
-    }
-
-    #[test]
-    fn test_valid_model_config_update() {
-        let config_str = create_pi_provider_config(
-            "mlx-community/Qwen3.5-4B-MLX-4bit",
-            "http://127.0.0.1:0000/v1",
-        )
-        .unwrap();
-
-        let config: PiModelConfig = serde_json::from_str(&config_str).unwrap();
-
-        let expected_json = expected_pi_provider_json(
-            "mlx-community/Qwen3.5-4B-MLX-4bit",
-            "http://127.0.0.1:0000/v1",
-        );
-
-        assert_eq!(expected_json, serde_json::to_value(&config).unwrap());
-
-        let new_config_str = try_update_pi_provider_model(&config_str, "new_model").unwrap();
-
-        let new_config: PiModelConfig = serde_json::from_str(&new_config_str).unwrap();
-
-        let expected_json = expected_pi_provider_json("new_model", "http://127.0.0.1:0000/v1");
-
-        assert_eq!(expected_json, serde_json::to_value(&new_config).unwrap());
-        assert_ne!(config_str, new_config_str);
-    }
-
-    #[test]
-    fn test_no_model_config_update() {
-        let config_str = create_pi_provider_config(
-            "mlx-community/Qwen3.5-4B-MLX-4bit",
-            "http://127.0.0.1:0000/v1",
-        )
-        .unwrap();
-
-        let config: PiModelConfig = serde_json::from_str(&config_str).unwrap();
-
-        let expected_json = expected_pi_provider_json(
-            "mlx-community/Qwen3.5-4B-MLX-4bit",
-            "http://127.0.0.1:0000/v1",
-        );
-
-        assert_eq!(expected_json, serde_json::to_value(&config).unwrap());
-
-        let new_config_str =
-            try_update_pi_provider_model(&config_str, "mlx-community/Qwen3.5-4B-MLX-4bit").unwrap();
-
-        assert_eq!(config_str, new_config_str);
     }
 
     #[test]

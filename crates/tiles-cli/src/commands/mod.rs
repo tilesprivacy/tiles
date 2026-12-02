@@ -8,5 +8,6 @@ pub(crate) mod link;
 pub(crate) mod network;
 pub(crate) mod remote;
 pub(crate) mod repl;
+pub(crate) mod run;
 pub(crate) mod server;
 pub(crate) mod ui;

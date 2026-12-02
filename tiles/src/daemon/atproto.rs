@@ -204,7 +204,7 @@ mod tests {
     use axum::http::StatusCode;
     use futures_util::stream;
     use http_body_util::BodyExt;
-    use tiles_cli::take_events;
+    use tiles_cli::take_events_bytes;
 
     #[tokio::test]
     async fn an_expired_sign_in_is_answered_like_a_missing_one() {
@@ -230,15 +230,15 @@ mod tests {
     }
 
     // the bytes axum sends for these events, so the tests read what a client really gets
-    async fn wire(events: Vec<Event>) -> String {
-        let body = Sse::new(stream::iter(events.into_iter().map(Ok::<_, Infallible>)))
+    async fn wire(events: Vec<Event>) -> Vec<u8> {
+        Sse::new(stream::iter(events.into_iter().map(Ok::<_, Infallible>)))
             .into_response()
             .into_body()
             .collect()
             .await
             .unwrap()
-            .to_bytes();
-        String::from_utf8(body.to_vec()).unwrap()
+            .to_bytes()
+            .to_vec()
     }
 
     #[tokio::test]
@@ -254,7 +254,7 @@ mod tests {
         ])
         .await;
 
-        let events = take_events(&mut pending);
+        let events = take_events_bytes(&mut pending);
         assert!(pending.is_empty());
         let names: Vec<_> = events.iter().map(|(name, _)| name.as_str()).collect();
         assert_eq!(names, ["authorize", "signed_in", "error"]);
@@ -277,11 +277,11 @@ mod tests {
         .await;
         let (first, rest) = sent.split_at(sent.len() / 2);
 
-        let mut pending = first.to_owned();
-        assert!(take_events(&mut pending).is_empty());
+        let mut pending = first.to_vec();
+        assert!(take_events_bytes(&mut pending).is_empty());
 
-        pending.push_str(rest);
-        let events = take_events(&mut pending);
+        pending.extend_from_slice(rest);
+        let events = take_events_bytes(&mut pending);
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].1["url"], "https://bsky.social/oauth");
     }

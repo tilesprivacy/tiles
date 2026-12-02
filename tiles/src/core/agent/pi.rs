@@ -30,6 +30,8 @@ pub struct PiAgent {
     pub reader: PiReader,
     /// The system prompt Pi was started with, it can't be changed afterwards
     pub system_prompt: String,
+    /// The local inference/proxy port Pi was configured to talk to
+    pub port: u32,
 }
 
 #[derive(Debug)]
@@ -92,6 +94,7 @@ pub fn new(model_name: &str, system_prompt: &str, port: u32) -> Result<PiAgent> 
         },
         writer: PiWriter { stdin: pi_stdin },
         system_prompt: system_prompt.to_owned(),
+        port,
     })
 }
 
@@ -145,12 +148,6 @@ pub async fn handle_graceful_exit(writer: &mut PiWriter) -> Result<()> {
         "type": "abort",
     });
     writer.send_to_pi(end_payload).await
-}
-
-impl PiAgent {
-    pub fn split(self) -> (Child, PiReader, PiWriter) {
-        (self.process, self.reader, self.writer)
-    }
 }
 
 impl PiWriter {
@@ -297,6 +294,7 @@ pub fn from_test_command(program: &str, args: &[&str]) -> anyhow::Result<PiAgent
             lines: BufReader::new(stdout).lines(),
         },
         system_prompt: String::new(),
+        port: crate::utils::config::PY_PORT,
     })
 }
 

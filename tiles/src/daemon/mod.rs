@@ -219,14 +219,6 @@ impl<T: Serialize> ApiResponse<T> {
     }
 }
 
-pub struct ApiCleanupGuard;
-
-impl Drop for ApiCleanupGuard {
-    fn drop(&mut self) {
-        log::info!("Dropping the request")
-    }
-}
-
 struct InternalAppState {
     pub callback_sender: Mutex<Option<oneshot::Sender<AtCallbackParams>>>,
     pub shutdown_sender: Mutex<Option<oneshot::Sender<bool>>>,
@@ -235,17 +227,6 @@ struct InternalAppState {
 #[derive(serde::Deserialize)]
 pub struct SendParams {
     model_name: String,
-}
-
-#[derive(serde::Deserialize, serde::Serialize)]
-pub struct RemoteConnectParams {
-    ticket: String,
-}
-
-#[derive(serde::Deserialize, serde::Serialize)]
-pub struct RemoteStatus {
-    running: bool,
-    ticket: Option<String>,
 }
 
 const DEFAULT_DAEMON_PORT: u32 = 1729;
@@ -378,7 +359,7 @@ fn is_json(headers: &HeaderMap) -> bool {
 }
 
 /// The client for CLI calls, once the daemon is up and on this version
-pub async fn daemon_client() -> Result<&'static Client> {
+async fn daemon_client() -> Result<&'static Client> {
     static CLIENT: OnceCell<Client> = OnceCell::const_new();
     // a running daemon on this version costs one ping
     start_cmd(None).await?;
@@ -809,21 +790,6 @@ fn get_port(port: Option<u32>) -> u32 {
     }
 }
 
-pub async fn connect_remote(ticket: &str) -> Result<()> {
-    let res = daemon_client()
-        .await?
-        .post(daemon_url("/connect-remote"))
-        .query(&[("ticket", ticket)])
-        .header(CONTENT_TYPE, "application/json")
-        .send()
-        .await;
-
-    match res {
-        Err(err) => Err(anyhow!("Daemon remote connect failed due to {:?}", err)),
-        Ok(_response) => Ok(()),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
@@ -909,6 +875,7 @@ mod tests {
     async fn state_changing_routes_refuse_get() {
         for path in [
             "/shutdown",
+            "/v1/tilekit/model/load",
             "/v1/tilekit/net/inference/share",
             "/v1/tilekit/net/inference/unshare",
             "/v1/tilekit/net/inference/connect",

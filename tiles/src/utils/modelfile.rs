@@ -574,7 +574,8 @@ mod tests {
 
     #[test]
     fn test_parse_modelfile_from_file() {
-        let modelfile = parse_from_file("fixtures/a.modelfile").unwrap();
+        let modelfile =
+            parse_from_file(concat!(env!("CARGO_MANIFEST_DIR"), "/fixtures/a.modelfile")).unwrap();
         assert_eq!(modelfile.from, Some("llama3.2".to_owned()));
         assert_eq!(modelfile.quant, Some("latest".to_owned()));
     }
@@ -595,7 +596,10 @@ mod tests {
 
     #[test]
     fn test_parse_modelfile_from_file_mistral() -> Result<(), Box<dyn Error>> {
-        let modelfile = parse_from_file("fixtures/mistral.modelfile")?;
+        let modelfile = parse_from_file(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/fixtures/mistral.modelfile"
+        ))?;
         // There should be 8 tokens in the modelfile including comments
         assert_eq!(modelfile.data.len(), 8);
         Ok(())
@@ -611,7 +615,13 @@ mod tests {
     #[test]
     fn test_parse_bad_modelfile() {
         // modelfile has more than 2 FROM
-        assert!(parse_from_file("fixtures/llama_bad.Modelfile").is_err())
+        assert!(
+            parse_from_file(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/fixtures/llama_bad.Modelfile"
+            ))
+            .is_err()
+        )
     }
 
     #[test]

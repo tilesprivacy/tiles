@@ -5,7 +5,7 @@ use serde_json::json;
 
 use crate::api::{AtprotoAccount, DaemonApi};
 use crate::browser::open_in_browser;
-use crate::sse::take_events;
+use crate::sse::take_events_bytes;
 
 /// Signs in through the daemon, the same flow every client uses: prints and
 /// opens the url, then waits for the browser to come back
@@ -26,10 +26,10 @@ pub async fn sign_in(api: &DaemonApi, handle: &str) -> Result<AtprotoAccount> {
     }
 
     let mut res = res;
-    let mut pending = String::new();
+    let mut pending = Vec::new();
     while let Some(chunk) = res.chunk().await? {
-        pending.push_str(&String::from_utf8_lossy(&chunk));
-        for (name, data) in take_events(&mut pending) {
+        pending.extend_from_slice(&chunk);
+        for (name, data) in take_events_bytes(&mut pending) {
             match name.as_str() {
                 "authorize" => {
                     let url = data["url"]
