@@ -568,7 +568,8 @@ async fn verify_invocation_token(auth_token: &str, msg: &NetworkMessage) -> Resu
     verify_invocation(invocation).await
 }
 
-async fn create_auth_invocation_token(
+// TODO: A utils fn, shld be moved somewhere..
+pub async fn create_auth_invocation_token(
     subject_did: &str,
     common_conn: tokio_rusqlite::rusqlite::Connection,
 ) -> Result<String> {
@@ -933,10 +934,14 @@ pub fn get_full_alpns() -> Vec<Vec<u8>> {
 pub fn get_unshare_alpns() -> Vec<Vec<u8>> {
     vec![iroh_gossip::ALPN.to_vec(), iroh_blobs::ALPN.to_vec()]
 }
-pub fn create_endpoint_ticket(endpoint: Endpoint) -> String {
-    let addr = endpoint.addr();
-    info!("Endpoint addr:\n{:?}", addr);
-    EndpointTicket::from(addr).to_string()
+pub fn create_endpoint_ticket(endpoint: Endpoint, handle: Option<String>) -> String {
+    if handle.is_none() {
+        "".to_string()
+    } else {
+        let addr = endpoint.addr();
+        info!("Endpoint addr:\n{:?}", addr);
+        EndpointTicket::from(addr).to_string()
+    }
 }
 
 fn create_topic_id(topic_name: &str) -> TopicId {

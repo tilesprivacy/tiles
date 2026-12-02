@@ -81,17 +81,23 @@ pub struct SyncParams {
 
 #[derive(Serialize, Deserialize)]
 pub struct ConnectRemoteInferenceParams {
-    // TODO: this could be optional later
-    token: String,
-    // TODO: later add an optional  DID of the renter (or dial by nickname, if linked)
+    // If provided as DID or ATproto handle
+    pub handle: Option<String>,
+    // If provided as UCAN token
+    pub token: Option<String>,
     //TODO: maybe add optionl port
 }
 
 #[derive(serde::Deserialize, serde::Serialize)]
 pub struct RemoteStatus {
     running: bool,
-    ticket: Option<String>,
 }
+
+#[derive(serde::Deserialize)]
+pub struct ShareRemoteInferenceParams {
+    pub handle: Option<String>,
+}
+
 pub fn network_router() -> Router<Arc<AppState>> {
     Router::new()
         .route("/v1/tilekit/net/start-network", post(start_network))
@@ -342,7 +348,6 @@ pub async fn connect_remote_inference(
             ));
         }
         let disconnect_token = CancellationToken::new();
-        let token = params.token.clone();
         // create a channel for streaming response
         let (tx, rx) = mpsc::channel::<Event>(10);
         let disconnect_token_clone = disconnect_token.clone();
@@ -351,7 +356,7 @@ pub async fn connect_remote_inference(
         drop(token_guard);
         // start a task, and start connect
         tokio::spawn(async move {
-            let _res = connect(token, endpoint, disconnect_token_clone, tx).await;
+            let _res = connect(params, endpoint, disconnect_token_clone, tx).await;
             let mut token_guard = inference.client_disconnect_token.lock().await;
             if let Some(client_token) = token_guard.take() {
                 client_token.cancel();
@@ -422,6 +427,7 @@ async fn is_remote_inference_running(net_state: &NetworkState) -> bool {
 
 pub async fn share_remote_inference(
     State(state): State<Arc<AppState>>,
+    ApiJson(params): ApiJson<ShareRemoteInferenceParams>,
 ) -> Result<impl IntoResponse, AppError> {
     if !is_network_up(state.clone()).await {
         return Err(AppError::ServiceUnavailable(
@@ -432,10 +438,13 @@ pub async fn share_remote_inference(
     // Checking if inference server is running
     ping_server().await?;
 
-    share_remote_inference_ready(state).await
+    share_remote_inference_ready(state, params).await
 }
 
-async fn share_remote_inference_ready(state: Arc<AppState>) -> Result<impl IntoResponse, AppError> {
+async fn share_remote_inference_ready(
+    state: Arc<AppState>,
+    params: ShareRemoteInferenceParams,
+) -> Result<impl IntoResponse, AppError> {
     let (endpoint, inference) = {
         let network_state = state.network_state.read().await;
         let net_state = network_state.as_ref().ok_or_else(|| {
@@ -485,10 +494,9 @@ async fn share_remote_inference_ready(state: Arc<AppState>) -> Result<impl IntoR
 
         endpoint.set_alpns(get_full_alpns());
         let disconnect_token = CancellationToken::new();
-        let ticket = create_endpoint_ticket(endpoint);
+        let ticket = create_endpoint_ticket(endpoint, params.handle);
         *token_guard = Some(disconnect_token);
-        let mut ticket_guard = net_state.remote_inference.ticket.lock().await;
-        *ticket_guard = Some(ticket.clone());
+
         Ok(ApiResponse::success(SimpleResponse { message: ticket }))
     } else {
         Err(AppError::ServiceUnavailable(
@@ -519,11 +527,9 @@ pub async fn unshare_remote_inference(
             .host_disconnect_token
             .lock()
             .await;
-        let mut ticket_guard = net_state.remote_inference.ticket.lock().await;
         if let Some(host_token) = token_guard.take() {
             host_token.cancel();
         }
-        *ticket_guard = None;
         Ok(ApiResponse::success(SimpleResponse {
             message: "Remote inference unshared".to_string(),
         }))
@@ -551,11 +557,9 @@ pub async fn get_remote_inference_status(
             .lock()
             .await
             .is_some();
-        let ticket_guard = net_state.remote_inference.ticket.lock().await;
 
         Ok(ApiResponse::success(RemoteStatus {
             running: is_running,
-            ticket: ticket_guard.as_deref().map(|s| s.to_string()),
         }))
     } else {
         Err(AppError::CannotProcess(
@@ -564,7 +568,7 @@ pub async fn get_remote_inference_status(
     }
 }
 
-fn get_did_from_device_handle(handle: String, common_db_conn: &Connection) -> Result<String> {
+pub fn get_did_from_device_handle(handle: String, common_db_conn: &Connection) -> Result<String> {
     if handle.starts_with("did:key") {
         Ok(handle)
     } else {
@@ -750,17 +754,18 @@ mod tests {
             .unwrap();
         let app = network_router().with_state(state.clone());
 
-        let share = share_remote_inference_ready(state.clone())
-            .await
-            .unwrap()
-            .into_response();
+        let share = share_remote_inference_ready(
+            state.clone(),
+            ShareRemoteInferenceParams { handle: None },
+        )
+        .await
+        .unwrap()
+        .into_response();
         assert_eq!(share.status(), StatusCode::OK);
         let body = share.into_body().collect().await.unwrap().to_bytes();
         let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
         let ticket = body["data"]["message"].as_str().unwrap();
-        ticket
-            .parse::<iroh_tickets::endpoint::EndpointTicket>()
-            .unwrap();
+        assert!(ticket.is_empty());
 
         let status = app
             .clone()
@@ -775,9 +780,12 @@ mod tests {
         let body = status.into_body().collect().await.unwrap().to_bytes();
         let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(body["data"]["running"], true);
-        assert_eq!(body["data"]["ticket"], ticket);
 
-        let duplicate = share_remote_inference_ready(state.clone()).await;
+        let duplicate = share_remote_inference_ready(
+            state.clone(),
+            ShareRemoteInferenceParams { handle: None },
+        )
+        .await;
         assert!(matches!(duplicate, Err(AppError::AlreadyExists(_))));
 
         let unshare = app
@@ -815,7 +823,8 @@ mod tests {
             .unwrap();
         assert_eq!(stop.status(), StatusCode::OK);
 
-        let share_after_stop = share_remote_inference_ready(state).await;
+        let share_after_stop =
+            share_remote_inference_ready(state, ShareRemoteInferenceParams { handle: None }).await;
         assert!(matches!(
             share_after_stop,
             Err(AppError::ServiceUnavailable(_))
@@ -846,10 +855,13 @@ mod tests {
         do_start_network(host_state.clone(), host_db.common)
             .await
             .unwrap();
-        let share = share_remote_inference_ready(host_state.clone())
-            .await
-            .unwrap()
-            .into_response();
+        let share = share_remote_inference_ready(
+            host_state.clone(),
+            ShareRemoteInferenceParams { handle: None },
+        )
+        .await
+        .unwrap()
+        .into_response();
         let body = share.into_body().collect().await.unwrap().to_bytes();
         let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
         let ticket = body["data"]["message"].as_str().unwrap();
