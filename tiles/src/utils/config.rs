@@ -463,7 +463,7 @@ impl std::fmt::Display for ModelCacheError {
 impl std::error::Error for ModelCacheError {}
 
 pub fn get_model_cache(model_name: &str) -> Result<PathBuf> {
-    let (repo, _quant) = tilekit::modelfile::split_model_spec(model_name);
+    let (repo, _quant) = crate::utils::modelfile::split_model_spec(model_name);
     let hf_model_dir = if repo.contains("/") {
         let model_spec_parts = repo.split("/").collect::<Vec<&str>>();
         format!("models--{}--{}", model_spec_parts[0], model_spec_parts[1])

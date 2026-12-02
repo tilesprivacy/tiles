@@ -1,10 +1,10 @@
 //! Types we use for Agent communication
 
+use crate::utils::modelfile::Role;
 use anyhow::anyhow;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use std::str::FromStr;
-use tilekit::modelfile::Role;
 
 //TODO: Change this into harness agnostic types in the names
 

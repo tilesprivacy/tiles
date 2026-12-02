@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use crate::utils::modelfile::Role;
 use axum::{
     Router,
     body::Bytes,
@@ -11,7 +12,6 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::error::Category;
-use tilekit::modelfile::Role;
 use tokio_rusqlite::rusqlite::Connection;
 
 use crate::core::{

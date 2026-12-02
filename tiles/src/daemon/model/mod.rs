@@ -14,6 +14,7 @@ use std::{
     time::{Duration, SystemTime},
 };
 
+use crate::utils::modelfile::{self, Modelfile, split_model_spec};
 use anyhow::{Context, anyhow, bail};
 use axum::{
     Router,
@@ -30,7 +31,6 @@ use futures_util::future::join_all;
 use reqwest::{Client, StatusCode};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, error::Category, json};
-use tilekit::modelfile::{Modelfile, split_model_spec};
 use tokio::sync::broadcast::{self, error::RecvError};
 
 pub use bundled::{get_default_modelfile, picked_modelfile};
@@ -283,7 +283,7 @@ fn default_or_newest(default: Option<&Spec>, downloaded: Vec<(Spec, SystemTime)>
 
 fn modelfile_spec(path: &Path) -> anyhow::Result<Spec> {
     let modelfile =
-        tilekit::modelfile::parse_from_file(&path.to_string_lossy()).map_err(anyhow::Error::msg)?;
+        modelfile::parse_from_file(&path.to_string_lossy()).map_err(anyhow::Error::msg)?;
     let repo = modelfile
         .from
         .with_context(|| format!("{} has no FROM", path.display()))?;
@@ -555,31 +555,29 @@ fn resolve_load_target(
     modelfile_text: Option<&str>,
 ) -> Result<ResolvedLoadTarget, AppError> {
     let (modelfile, default_system) = if let Some(text) = modelfile_text {
-        let modelfile = tilekit::modelfile::parse(text)
+        let modelfile = modelfile::parse(text)
             .map_err(|err| AppError::BadRequest(format!("Invalid Modelfile: {err}")))?;
         let default_system = get_default_modelfile(provider)
             .ok()
-            .and_then(|path| tilekit::modelfile::parse_from_file(&path.to_string_lossy()).ok())
+            .and_then(|path| modelfile::parse_from_file(&path.to_string_lossy()).ok())
             .and_then(|mf| mf.system);
         (modelfile, default_system)
     } else {
         let default_path =
             get_default_modelfile(provider).map_err(|err| AppError::NotFound(err.to_string()))?;
-        let default_modelfile =
-            tilekit::modelfile::parse_from_file(&default_path.to_string_lossy()).map_err(
-                |err| AppError::InternalServerError(format!("Invalid default Modelfile: {err}")),
-            )?;
+        let default_modelfile = modelfile::parse_from_file(&default_path.to_string_lossy())
+            .map_err(|err| {
+                AppError::InternalServerError(format!("Invalid default Modelfile: {err}"))
+            })?;
         let picked_path = default_path
             .parent()
             .and_then(|dir| picked_modelfile(dir, picked.as_deref()?));
         let modelfile = match picked_path {
-            Some(path) => {
-                tilekit::modelfile::parse_from_file(&path.to_string_lossy()).map_err(|err| {
-                    AppError::InternalServerError(format!(
-                        "Invalid Modelfile for the picked model: {err}"
-                    ))
-                })?
-            }
+            Some(path) => modelfile::parse_from_file(&path.to_string_lossy()).map_err(|err| {
+                AppError::InternalServerError(format!(
+                    "Invalid Modelfile for the picked model: {err}"
+                ))
+            })?,
             None => default_modelfile.clone(),
         };
         (modelfile, default_modelfile.system)

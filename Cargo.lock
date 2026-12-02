@@ -6158,15 +6158,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "tilekit"
-version = "0.2.0"
-dependencies = [
- "nom 8.0.0",
- "serde",
- "serde_json",
-]
-
-[[package]]
 name = "tiles"
 version = "0.5.2"
 dependencies = [
@@ -6202,6 +6193,7 @@ dependencies = [
  "keyring-core",
  "log",
  "nix 0.29.0",
+ "nom 8.0.0",
  "owo-colors",
  "postcard",
  "reqwest 0.12.28",
@@ -6214,7 +6206,6 @@ dependencies = [
  "sha2 0.10.9",
  "tar",
  "tempfile",
- "tilekit",
  "tiles-cli",
  "tiles-engine",
  "tokio",

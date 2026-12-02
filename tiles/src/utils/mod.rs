@@ -5,6 +5,7 @@ pub mod crypto;
 pub mod hf_model_downloader;
 pub mod installer;
 pub mod lexicons;
+pub mod modelfile;
 pub mod shell_path;
 pub mod uninstaller;
 
