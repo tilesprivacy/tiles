@@ -11,7 +11,7 @@ use std::{
     fmt,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
-    time::SystemTime,
+    time::{Duration, SystemTime},
 };
 
 use anyhow::{Context, anyhow, bail};
@@ -614,6 +614,9 @@ fn model_load_warnings(payload: &Value) -> Vec<String> {
         .unwrap_or_default()
 }
 
+// slightly above the python server's 600s wait_until_ready limit
+const MODEL_LOAD_TIMEOUT: Duration = Duration::from_secs(610);
+
 async fn load_model_on_server(
     client: &Client,
     server_base_url: &str,
@@ -630,6 +633,7 @@ async fn load_model_on_server(
     });
     let res = client
         .post(format!("{server_base_url}/start"))
+        .timeout(MODEL_LOAD_TIMEOUT)
         .json(&body)
         .send()
         .await

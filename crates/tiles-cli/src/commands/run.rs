@@ -9,7 +9,7 @@ use owo_colors::OwoColorize;
 use serde_json::{Map, Value};
 use tokio::task::JoinHandle;
 
-use crate::api::{AgentState, DaemonApi, ModelLoadOutcome, Session};
+use crate::api::{AgentState, DaemonApi, ModelLoadOutcome, ServerState, Session};
 use crate::commands::remote::connect_remote_inference;
 use crate::commands::repl::{
     resume_daemon_session, send_prompt, set_reasoning_command, share_session_command,
@@ -60,7 +60,8 @@ pub async fn run(api: &DaemonApi, options: RunOptions) -> Result<()> {
 
     let server_started = if options.manage_server {
         match api.start_server().await {
-            Ok(_) => true,
+            Ok(ServerState::Started) => true,
+            Ok(_) => false,
             Err(err) => {
                 eprintln!("Failed to start inference server: {err}");
                 false
