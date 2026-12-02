@@ -3,13 +3,11 @@ resolver = "3"
 members = [
     "crates/tiles-cli",
     "crates/tiles-engine",
-    "tilekit",
     "tiles",
 ]
 
 default-members = [
     "crates/tiles-cli",
     "crates/tiles-engine",
-    "tilekit",
     "tiles",
 ]

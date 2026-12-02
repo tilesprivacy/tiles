@@ -28,7 +28,10 @@ pub fn config_router() -> Router<Arc<AppState>> {
         .route(LLAMA_PATH, get(list_llama_settings))
         .route("/v1/tilekit/config/llama/set", post(set_llama_settings))
         .route("/v1/tilekit/config/llama/reset", post(reset_llama_settings))
-        .route("/v1/tilekit/config/inference", post(set_inference_config))
+        .route(
+            "/v1/tilekit/config/inference",
+            get(get_inference_daemon_config).post(set_inference_config),
+        )
         .route("/v1/tilekit/config/data/path", get(get_data_path))
         .route("/v1/tilekit/config/data/set-path", post(set_data_path))
 }
@@ -93,6 +96,19 @@ fn settings_response(settings: Result<Vec<LlamaSetting>>) -> Result<impl IntoRes
 #[derive(Deserialize)]
 struct InferenceConfigRequest {
     daemon: bool,
+}
+
+async fn get_inference_daemon_config() -> Result<impl IntoResponse, AppError> {
+    inference_daemon_response(get_inference_config())
+}
+
+fn inference_daemon_response(
+    config: Result<Option<InferenceConfig>>,
+) -> Result<impl IntoResponse, AppError> {
+    let config = config
+        .map_err(|err| AppError::InternalServerError(format!("Couldn't use config.toml: {err}")))?
+        .unwrap_or_default();
+    Ok(ApiResponse::success(json!({ "daemon": config.daemon })))
 }
 
 async fn set_inference_config(
@@ -246,5 +262,27 @@ mod tests {
         let body = response.into_body().collect().await.unwrap().to_bytes();
         let body: Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(body["data"]["path"], tmp.path().display().to_string());
+    }
+
+    #[tokio::test]
+    async fn inference_daemon_defaults_to_false_and_reflects_saved_flag() {
+        let default_res = inference_daemon_response(Ok(None)).unwrap().into_response();
+        assert_eq!(default_res.status(), axum::http::StatusCode::OK);
+        let body = default_res.into_body().collect().await.unwrap().to_bytes();
+        let body: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["data"]["daemon"], false);
+
+        let enabled_res = inference_daemon_response(Ok(Some(InferenceConfig { daemon: true })))
+            .unwrap()
+            .into_response();
+        assert_eq!(enabled_res.status(), axum::http::StatusCode::OK);
+        let body = enabled_res.into_body().collect().await.unwrap().to_bytes();
+        let body: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["data"]["daemon"], true);
+
+        let err = inference_daemon_response(Err(anyhow::anyhow!("disk error")))
+            .err()
+            .unwrap();
+        assert!(matches!(err, AppError::InternalServerError(_)));
     }
 }

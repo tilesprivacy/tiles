@@ -24,18 +24,9 @@ pub struct Session {
     pub name: String,
 }
 
-/// Saved session metadata returned alongside its messages
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-pub(crate) struct SessionDetails {
-    pub id: String,
-    pub name: String,
-    pub snapshot: Option<String>,
-}
-
 /// A saved message in a session
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub(crate) struct ChatMessage {
-    pub id: String,
     pub content: String,
 }
 
@@ -43,7 +34,7 @@ pub(crate) struct ChatMessage {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub(crate) struct SessionChats {
     pub chats: Vec<ChatMessage>,
-    pub sessions: Vec<SessionDetails>,
+    pub sessions: Vec<Session>,
 }
 
 /// The ATmosphere account that is signed in
@@ -230,11 +221,91 @@ struct SkillsResponse {
     skills: Vec<Skill>,
 }
 
+/// Header required by daemon download SSE streams when `pause_on_close=true`
+pub(crate) const CLIENT_HEADER: &str = "x-tiles-client";
+
 /// Remote inference sharing status returned by the daemon
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct RemoteInferenceStatus {
     pub running: bool,
     pub ticket: Option<String>,
+}
+
+/// Outcome of asking the daemon to load a model into the local inference server
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum ModelLoadOutcome {
+    Loaded {
+        model: String,
+        warnings: Vec<String>,
+    },
+    NeedsDownload {
+        model: String,
+    },
+}
+
+/// Progress state streamed by `/v1/tilekit/model/download`
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub(crate) enum ModelDownloadState {
+    Idle,
+    Downloading {
+        done: u64,
+        total: u64,
+        #[allow(dead_code)]
+        bytes_per_sec: u64,
+    },
+    Verifying {
+        done: u64,
+        total: u64,
+    },
+    Paused {
+        #[allow(dead_code)]
+        done: u64,
+        #[allow(dead_code)]
+        total: u64,
+    },
+    Done,
+    Failed {
+        reason: String,
+    },
+}
+
+/// Progress state streamed by `/v1/tilekit/engine/download`
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub(crate) enum EngineInstallState {
+    Idle,
+    Downloading {
+        engine: String,
+        done: u64,
+        total: u64,
+        #[allow(dead_code)]
+        bytes_per_sec: u64,
+    },
+    Unpacking {
+        #[allow(dead_code)]
+        engine: String,
+    },
+    Checking {
+        engine: String,
+    },
+    Paused {
+        #[allow(dead_code)]
+        engine: String,
+        #[allow(dead_code)]
+        done: u64,
+        #[allow(dead_code)]
+        total: u64,
+    },
+    Done {
+        engine: String,
+    },
+    Failed {
+        #[allow(dead_code)]
+        engine: String,
+        reason: String,
+    },
 }
 
 impl DaemonApi {
@@ -572,6 +643,17 @@ impl DaemonApi {
         response_data(res).await
     }
 
+    pub(crate) async fn fetch_inference_daemon(&self) -> Result<bool> {
+        let res = self
+            .client
+            .get(format!("{}/v1/tilekit/config/inference", self.address))
+            .send()
+            .await
+            .context("Could not reach the Tiles daemon")?;
+        let response: InferenceDaemonResponse = response_data(res).await?;
+        Ok(response.daemon)
+    }
+
     pub(crate) async fn set_inference_daemon(&self, daemon: bool) -> Result<bool> {
         let res = self
             .post_json("/v1/tilekit/config/inference", &json!({ "daemon": daemon }))
@@ -662,14 +744,18 @@ impl DaemonApi {
         Ok(response.skills)
     }
 
-    /// Starts a fresh chat session in the daemon, optionally from raw Modelfile text
-    pub async fn create_session(&self, modelfile: Option<&str>) -> Result<String> {
-        let body = match modelfile {
-            Some(text) => json!({ "modelfile": text }),
-            None => json!({}),
-        };
+    /// Starts a fresh chat session in the daemon, optionally from raw Modelfile text.
+    /// Set `remote` to route Pi to the remote inference proxy port.
+    pub async fn create_session(&self, modelfile: Option<&str>, remote: bool) -> Result<String> {
+        let mut body = Map::new();
+        if let Some(text) = modelfile {
+            body.insert("modelfile".to_owned(), Value::String(text.to_owned()));
+        }
+        if remote {
+            body.insert("remote".to_owned(), Value::Bool(true));
+        }
         let res = self
-            .post_json("/v1/tilekit/session/new", &body)
+            .post_json("/v1/tilekit/session/new", &Value::Object(body))
             .send()
             .await
             .context("Could not reach the Tiles daemon")?;
@@ -682,6 +768,7 @@ impl DaemonApi {
         &self,
         session_id: &str,
         modelfile: Option<&str>,
+        remote: bool,
     ) -> Result<String> {
         let mut body = Map::new();
         body.insert(
@@ -691,6 +778,9 @@ impl DaemonApi {
         if let Some(text) = modelfile {
             body.insert("modelfile".to_owned(), Value::String(text.to_owned()));
         }
+        if remote {
+            body.insert("remote".to_owned(), Value::Bool(true));
+        }
         let res = self
             .post_json("/v1/tilekit/session/resume", &Value::Object(body))
             .send()
@@ -698,6 +788,82 @@ impl DaemonApi {
             .context("Could not reach the Tiles daemon")?;
         let response: SessionIdResponse = response_data(res).await?;
         Ok(response.id)
+    }
+
+    /// Loads the picked or supplied model into the local inference server
+    pub async fn load_model(&self, modelfile: Option<&str>) -> Result<ModelLoadOutcome> {
+        let body = match modelfile {
+            Some(text) => json!({ "modelfile": text }),
+            None => json!({}),
+        };
+        let res = self
+            .post_json("/v1/tilekit/model/load", &body)
+            .send()
+            .await
+            .context("Could not reach the Tiles daemon")?;
+        response_data(res).await
+    }
+
+    pub(crate) async fn start_model_download(&self, model: &str) -> Result<ModelDownloadState> {
+        let res = self
+            .post_json("/v1/tilekit/model/download", &json!({ "model": model }))
+            .send()
+            .await
+            .context("Could not reach the Tiles daemon")?;
+        response_data(res).await
+    }
+
+    pub(crate) async fn open_model_download_stream(&self, model: &str) -> Result<Response> {
+        let res = self
+            .client
+            .get(format!("{}/v1/tilekit/model/download", self.address))
+            .header(CLIENT_HEADER, "cli")
+            .query(&[("model", model), ("pause_on_close", "true")])
+            .send()
+            .await
+            .context("Could not reach the Tiles daemon")?;
+        ensure_stream_ok(res, "The Tiles daemon refused the download").await
+    }
+
+    pub(crate) async fn fetch_engine_status(&self) -> Result<Value> {
+        let res = self
+            .client
+            .get(format!("{}/v1/tilekit/engine/status", self.address))
+            .send()
+            .await
+            .context("Could not reach the Tiles daemon")?;
+        response_data(res).await
+    }
+
+    pub(crate) async fn select_engine(&self, engine: &str) -> Result<()> {
+        let res = self
+            .post_json("/v1/tilekit/engine/select", &json!({ "engine": engine }))
+            .send()
+            .await
+            .context("Could not reach the Tiles daemon")?;
+        let _: Value = response_data(res).await?;
+        Ok(())
+    }
+
+    pub(crate) async fn start_engine_download(&self) -> Result<EngineInstallState> {
+        let res = self
+            .post_json("/v1/tilekit/engine/download", &json!({}))
+            .send()
+            .await
+            .context("Could not reach the Tiles daemon")?;
+        response_data(res).await
+    }
+
+    pub(crate) async fn open_engine_download_stream(&self) -> Result<Response> {
+        let res = self
+            .client
+            .get(format!("{}/v1/tilekit/engine/download", self.address))
+            .header(CLIENT_HEADER, "cli")
+            .query(&[("pause_on_close", "true")])
+            .send()
+            .await
+            .context("Could not reach the Tiles daemon")?;
+        ensure_stream_ok(res, "The Tiles daemon refused the engine download").await
     }
 
     /// Sends a prompt to the daemon agent and streams parsed SSE events to `on_event`
@@ -932,6 +1098,15 @@ fn parse_prompt_event(name: &str, raw: &str) -> Option<PromptEvent> {
     }
 }
 
+async fn ensure_stream_ok(res: Response, fallback: &str) -> Result<Response> {
+    if res.status().is_success() {
+        return Ok(res);
+    }
+    let body: Value = res.json().await.unwrap_or_default();
+    let reason = body["reason"].as_str().unwrap_or(fallback);
+    bail!("{reason}");
+}
+
 async fn response_data<T: DeserializeOwned>(res: Response) -> Result<T> {
     let ok = res.status().is_success();
     let mut body: Value = res
@@ -1048,8 +1223,14 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(loaded.chats.len(), 2);
-        assert_eq!(loaded.chats[1].id, "c2");
-        assert_eq!(loaded.sessions[0].snapshot.as_deref(), Some("{}"));
+        assert_eq!(loaded.chats[1].content, "hello");
+        assert_eq!(
+            loaded.sessions[0],
+            Session {
+                id: "abc".to_owned(),
+                name: "hi".to_owned(),
+            }
+        );
 
         let missing = daemon_answering(
             "GET",
@@ -1816,11 +1997,11 @@ mod tests {
             }]
         );
         assert_eq!(
-            api.create_session(Some("FROM qwen")).await.unwrap(),
+            api.create_session(Some("FROM qwen"), false).await.unwrap(),
             "sess-new"
         );
         assert_eq!(
-            api.resume_session("sess-old", None).await.unwrap(),
+            api.resume_session("sess-old", None, false).await.unwrap(),
             "sess-old"
         );
     }
@@ -2036,5 +2217,87 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err.to_string(), "Network not up, please start network");
+    }
+
+    #[tokio::test]
+    async fn load_model_and_inference_daemon_config_round_trip() {
+        let server = MockServer::start().await;
+
+        Mock::given(method("GET"))
+            .and(path("/v1/tilekit/config/inference"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "status": "success",
+                "data": { "daemon": true }
+            })))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("POST"))
+            .and(path("/v1/tilekit/model/load"))
+            .and(body_json(json!({ "modelfile": "FROM org/repo:Q4_K_M" })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "status": "success",
+                "data": {
+                    "state": "loaded",
+                    "model": "org/repo:Q4_K_M",
+                    "warnings": ["MTP head missing"]
+                }
+            })))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("POST"))
+            .and(path("/v1/tilekit/model/load"))
+            .and(body_json(json!({})))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "status": "success",
+                "data": {
+                    "state": "needs_download",
+                    "model": "org/default:Q4_K_M"
+                }
+            })))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("POST"))
+            .and(path("/v1/tilekit/session/new"))
+            .and(body_json(json!({ "remote": true })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "status": "success",
+                "data": { "id": "sess-remote" }
+            })))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("POST"))
+            .and(path("/v1/tilekit/session/resume"))
+            .and(body_json(json!({ "session_id": "sess-1", "remote": true })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "status": "success",
+                "data": { "id": "sess-1" }
+            })))
+            .mount(&server)
+            .await;
+
+        let api = api_for(&server);
+        assert!(api.fetch_inference_daemon().await.unwrap());
+        assert_eq!(
+            api.load_model(Some("FROM org/repo:Q4_K_M")).await.unwrap(),
+            ModelLoadOutcome::Loaded {
+                model: "org/repo:Q4_K_M".to_owned(),
+                warnings: vec!["MTP head missing".to_owned()],
+            }
+        );
+        assert_eq!(
+            api.load_model(None).await.unwrap(),
+            ModelLoadOutcome::NeedsDownload {
+                model: "org/default:Q4_K_M".to_owned(),
+            }
+        );
+        assert_eq!(api.create_session(None, true).await.unwrap(), "sess-remote");
+        assert_eq!(
+            api.resume_session("sess-1", None, true).await.unwrap(),
+            "sess-1"
+        );
     }
 }

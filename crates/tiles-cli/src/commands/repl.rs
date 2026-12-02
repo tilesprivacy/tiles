@@ -13,16 +13,6 @@ use crate::api::{
 };
 use crate::atproto::sign_in;
 
-/// A saved session loaded from the daemon for `/resume`
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LoadedSession {
-    pub id: String,
-    pub name: String,
-    pub snapshot: Option<String>,
-    pub history: String,
-    pub last_chat_id: Option<String>,
-}
-
 /// `/sessions`: prints the saved sessions, newest first
 pub async fn show_session_list(api: &DaemonApi) -> Result<()> {
     for line in session_list_lines(&api.fetch_sessions().await?) {
@@ -168,8 +158,8 @@ fn status_lines(
 }
 
 /// `/resume <sessionId>`: fetches a saved session through the daemon, prints its messages,
-/// and returns the loaded session state
-pub async fn load_session_history(api: &DaemonApi, args: &[&str]) -> Result<LoadedSession> {
+/// and returns its session metadata
+pub async fn load_session_history(api: &DaemonApi, args: &[&str]) -> Result<Session> {
     let session_id = parse_resume_session_id(args)?;
     let Some(delta) = api.fetch_session_chats(session_id).await? else {
         bail!("Session {session_id} not available");
@@ -177,7 +167,7 @@ pub async fn load_session_history(api: &DaemonApi, args: &[&str]) -> Result<Load
     for chat in &delta.chats {
         println!("{}", chat.content);
     }
-    loaded_session_from_chats(session_id, delta)
+    session_from_chats(session_id, delta)
 }
 
 fn parse_resume_session_id<'a>(args: &[&'a str]) -> Result<&'a str> {
@@ -190,23 +180,12 @@ fn parse_resume_session_id<'a>(args: &[&'a str]) -> Result<&'a str> {
     }
 }
 
-fn loaded_session_from_chats(session_id: &str, delta: SessionChats) -> Result<LoadedSession> {
-    let Some(saved) = delta.sessions.into_iter().next() else {
-        bail!("Session {session_id} not available");
-    };
-    let last_chat_id = delta.chats.last().map(|chat| chat.id.clone());
-    let history = delta
-        .chats
+fn session_from_chats(session_id: &str, delta: SessionChats) -> Result<Session> {
+    delta
+        .sessions
         .into_iter()
-        .map(|chat| chat.content)
-        .collect::<String>();
-    Ok(LoadedSession {
-        id: saved.id,
-        name: saved.name,
-        snapshot: saved.snapshot,
-        history,
-        last_chat_id,
-    })
+        .next()
+        .ok_or_else(|| anyhow::anyhow!("Session {session_id} not available"))
 }
 
 /// `/resume <sessionId>` through the daemon: prints the saved history and resumes the
@@ -215,9 +194,10 @@ pub async fn resume_daemon_session(
     api: &DaemonApi,
     args: &[&str],
     modelfile: Option<&str>,
-) -> Result<LoadedSession> {
+    remote: bool,
+) -> Result<Session> {
     let loaded = load_session_history(api, args).await?;
-    api.resume_session(&loaded.id, modelfile).await?;
+    api.resume_session(&loaded.id, modelfile, remote).await?;
     Ok(loaded)
 }
 
@@ -282,8 +262,12 @@ fn skill_list_lines(skills: &[Skill]) -> Vec<String> {
 }
 
 /// Starts a fresh chat session in the daemon, returning the new session id
-pub async fn start_new_session(api: &DaemonApi, modelfile: Option<&str>) -> Result<String> {
-    api.create_session(modelfile).await
+pub async fn start_new_session(
+    api: &DaemonApi,
+    modelfile: Option<&str>,
+    remote: bool,
+) -> Result<String> {
+    api.create_session(modelfile, remote).await
 }
 
 /// Sends a prompt through the daemon and streams the rendered reply to stdout
@@ -354,7 +338,7 @@ pub fn render_prompt_event(event: &PromptEvent, output: &mut impl Write) -> io::
 
 #[cfg(test)]
 mod tests {
-    use crate::api::{ChatMessage, SessionDetails};
+    use crate::api::ChatMessage;
 
     use super::*;
 
@@ -449,27 +433,24 @@ mod tests {
     }
 
     #[test]
-    fn resume_requires_a_session_id_and_builds_history() {
+    fn resume_requires_a_session_id_and_extracts_session() {
         assert!(parse_resume_session_id(&["resume"]).is_err());
         assert_eq!(parse_resume_session_id(&["resume", "abc"]).unwrap(), "abc");
 
-        let loaded = loaded_session_from_chats(
+        let loaded = session_from_chats(
             "abc",
             SessionChats {
                 chats: vec![
                     ChatMessage {
-                        id: "c1".to_owned(),
                         content: "hi ".to_owned(),
                     },
                     ChatMessage {
-                        id: "c2".to_owned(),
                         content: "there".to_owned(),
                     },
                 ],
-                sessions: vec![SessionDetails {
+                sessions: vec![Session {
                     id: "abc".to_owned(),
                     name: "hi".to_owned(),
-                    snapshot: Some("{}".to_owned()),
                 }],
             },
         )
@@ -477,9 +458,6 @@ mod tests {
 
         assert_eq!(loaded.id, "abc");
         assert_eq!(loaded.name, "hi");
-        assert_eq!(loaded.history, "hi there");
-        assert_eq!(loaded.last_chat_id.as_deref(), Some("c2"));
-        assert_eq!(loaded.snapshot.as_deref(), Some("{}"));
     }
 
     #[test]

@@ -11,9 +11,9 @@ use crate::core::agent::types::{PiMsgContent, PiMsgEvent};
 use crate::core::storage::db::get_db_conn;
 use crate::utils::get_unix_time_now;
 use crate::utils::lexicons::{SessionSnapshotRecord, Turn};
+use crate::utils::modelfile::Role;
 use anyhow::{Context, Result, anyhow};
 use log::{info, warn};
-use tilekit::modelfile::Role;
 use tokio::sync::mpsc::{self, Sender};
 use tokio::sync::oneshot;
 use tokio_rusqlite::rusqlite::types::FromSqlError;
@@ -674,7 +674,7 @@ pub mod tests {
 
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    use tilekit::modelfile::Role;
+    use crate::utils::modelfile::Role;
     use tokio_rusqlite::rusqlite::Connection;
     use uuid::Uuid;
 

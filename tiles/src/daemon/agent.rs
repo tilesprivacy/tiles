@@ -112,8 +112,9 @@ pub fn get_agent_start_params(
         None => get_default_modelfile(provider).map_err(|e| AppError::NotFound(e.to_string()))?,
     };
 
-    let default_modelfile = tilekit::modelfile::parse_from_file(&modelfile_path.to_string_lossy())
-        .map_err(|e| AppError::InternalServerError(e.to_string()))?;
+    let default_modelfile =
+        crate::utils::modelfile::parse_from_file(&modelfile_path.to_string_lossy())
+            .map_err(|e| AppError::InternalServerError(e.to_string()))?;
 
     let modelname =
         model_spec(&default_modelfile).map_err(|e| AppError::InternalServerError(e.to_string()))?;
@@ -126,7 +127,7 @@ pub fn get_agent_start_params(
 /// The model and system prompt of a Modelfile a client sent as text
 pub fn agent_start_params_from_modelfile(modelfile: &str) -> Result<(String, String), AppError> {
     let invalid = |reason: String| AppError::BadRequest(format!("Invalid Modelfile: {reason}"));
-    let modelfile = tilekit::modelfile::parse(modelfile).map_err(invalid)?;
+    let modelfile = crate::utils::modelfile::parse(modelfile).map_err(invalid)?;
     let modelname = model_spec(&modelfile).map_err(|e| invalid(e.to_string()))?;
 
     Ok((modelname, modelfile.system.unwrap_or_default()))

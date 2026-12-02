@@ -1,0 +1,22 @@
+info:
+  name: load-model
+  type: http
+  seq: 9
+
+http:
+  method: POST
+  url: "{{tilekit_base_url}}/model/load"
+  body:
+    type: json
+    data: |-
+      {}
+  auth: inherit
+
+settings:
+  encodeUrl: true
+  timeout: 0
+  followRedirects: true
+  maxRedirects: 5
+  forwardAuthorizationHeader: false
+
+docs: Loads the picked or supplied model into the local inference server, or returns `needs_download` when its GGUF is missing or fails to load
