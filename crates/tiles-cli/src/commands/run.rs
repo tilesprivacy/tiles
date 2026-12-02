@@ -10,12 +10,12 @@ use serde_json::{Map, Value};
 use tokio::task::JoinHandle;
 
 use crate::api::{AgentState, DaemonApi, ModelLoadOutcome, Session};
-use crate::commands::download::{offer_gpu_engine, pull_model};
 use crate::commands::remote::connect_remote_inference;
 use crate::commands::repl::{
     resume_daemon_session, send_prompt, set_reasoning_command, share_session_command,
     show_session_list, show_skills, show_status, start_new_session,
 };
+use crate::download::{offer_gpu_engine, pull_model};
 use crate::input::{InputType, create_line_editor, handle_input};
 
 const MAX_LOAD_MODEL_RETRIES: u8 = 3;

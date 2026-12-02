@@ -4,6 +4,7 @@ mod api;
 mod atproto;
 mod browser;
 mod commands;
+mod download;
 mod help;
 mod input;
 mod sse;
