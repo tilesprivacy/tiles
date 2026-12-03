@@ -25,7 +25,7 @@ impl Limit {
         Self { binding, period }
     }
 
-    async fn check(
+    pub(crate) async fn check(
         &self,
         ctx: &RouteContext<()>,
         key: String,
@@ -109,7 +109,10 @@ async fn guard(
     authenticate(req, ctx, did_limit).await
 }
 
-async fn read_body(req: &mut Request) -> std::result::Result<Vec<u8>, ApiError> {
+pub(crate) async fn read_body(
+    req: &mut Request,
+    max: usize,
+) -> std::result::Result<Vec<u8>, ApiError> {
     if !matches!(req.method(), Method::Post | Method::Put | Method::Delete) {
         return Ok(Vec::new());
     }
@@ -122,10 +125,10 @@ async fn read_body(req: &mut Request) -> std::result::Result<Vec<u8>, ApiError> 
     let length: usize = length
         .parse()
         .map_err(|_| ApiError::new(ErrorCode::InvalidRequest, "content-length is not a number"))?;
-    if length > MAX_BODY {
+    if length > max {
         return Err(ApiError::new(
             ErrorCode::PayloadTooLarge,
-            "request body is larger than 16 KiB",
+            format!("request body is larger than {} KiB", max / 1024),
         ));
     }
     Ok(req.bytes().await?)
@@ -136,7 +139,7 @@ async fn authenticate(
     ctx: &RouteContext<()>,
     did_limit: &Limit,
 ) -> std::result::Result<Device, ApiError> {
-    let body = read_body(&mut req).await?;
+    let body = read_body(&mut req, MAX_BODY).await?;
     let url = req.url()?;
     let host = url.host_str().unwrap_or_default();
     let authority = match url.port() {

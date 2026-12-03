@@ -1,4 +1,5 @@
 mod auth;
+mod relay;
 mod status;
 
 use std::borrow::Cow;
@@ -13,8 +14,16 @@ use worker::{
 const HEALTH: &str = "/health";
 const KEYS: &str = "/.well-known/tiles-licensing-keys.json";
 const STATUS: &str = "/v1/license/status";
+const RELAY_ACCESS: &str = "/v1/relay/access";
+const RELAY_ACCESS_BATCH: &str = "/v1/relay/access/batch";
 
-const ALLOWED: &[(&str, &str)] = &[(HEALTH, "GET, HEAD"), (KEYS, "GET, HEAD"), (STATUS, "GET")];
+const ALLOWED: &[(&str, &str)] = &[
+    (HEALTH, "GET, HEAD"),
+    (KEYS, "GET, HEAD"),
+    (STATUS, "GET"),
+    (RELAY_ACCESS, "POST"),
+    (RELAY_ACCESS_BATCH, "POST"),
+];
 
 pub(crate) struct ApiError {
     code: ErrorCode,
@@ -93,6 +102,8 @@ async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
         .get_async(STATUS, |req, ctx| {
             auth::device(req, ctx, &status::STATUS_DID_LIMIT, status::status)
         })
+        .post_async(RELAY_ACCESS, relay::access)
+        .post_async(RELAY_ACCESS_BATCH, relay::batch)
         .or_else_any_method("/", not_found)
         .or_else_any_method("/*path", not_found)
         .run(req, env)

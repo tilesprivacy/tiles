@@ -855,6 +855,7 @@ dependencies = [
  "jiff",
  "serde",
  "serde_json",
+ "subtle",
  "tiles-license-core",
  "worker",
 ]

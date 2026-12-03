@@ -6,7 +6,9 @@ pub enum ErrorCode {
     InvalidSignature,
     SignatureExpired,
     InvalidWebhookSignature,
+    RelayUnauthorized,
     NonceReplayed,
+    LicenseRevoked,
     DeviceNotActivated,
     NotFound,
     MethodNotAllowed,
@@ -23,7 +25,9 @@ impl ErrorCode {
             Self::InvalidSignature => "invalid_signature",
             Self::SignatureExpired => "signature_expired",
             Self::InvalidWebhookSignature => "invalid_webhook_signature",
+            Self::RelayUnauthorized => "relay_unauthorized",
             Self::NonceReplayed => "nonce_replayed",
+            Self::LicenseRevoked => "license_revoked",
             Self::DeviceNotActivated => "device_not_activated",
             Self::NotFound => "not_found",
             Self::MethodNotAllowed => "method_not_allowed",
@@ -40,7 +44,9 @@ impl ErrorCode {
             Self::InvalidSignature
             | Self::SignatureExpired
             | Self::InvalidWebhookSignature
+            | Self::RelayUnauthorized
             | Self::NonceReplayed => StatusCode::UNAUTHORIZED,
+            Self::LicenseRevoked => StatusCode::FORBIDDEN,
             Self::DeviceNotActivated | Self::NotFound => StatusCode::NOT_FOUND,
             Self::MethodNotAllowed => StatusCode::METHOD_NOT_ALLOWED,
             Self::LengthRequired => StatusCode::LENGTH_REQUIRED,

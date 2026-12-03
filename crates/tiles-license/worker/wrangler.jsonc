@@ -25,6 +25,16 @@
       "name": "STATUS_DID_LIMIT",
       "namespace_id": "1002",
       "simple": { "limit": 60, "period": 60 }
+    },
+    {
+      "name": "RELAY_DID_LIMIT",
+      "namespace_id": "1003",
+      "simple": { "limit": 30, "period": 60 }
+    },
+    {
+      "name": "RELAY_BATCH_LIMIT",
+      "namespace_id": "1004",
+      "simple": { "limit": 10, "period": 60 }
     }
   ],
   "d1_databases": [
@@ -37,6 +47,7 @@
   "vars": {
     "ALLOWED_AUTHORITIES": "[\"sandbox-license.tiles.run\"]",
     "PASETO_ACTIVE_KID": "tiles-lic-sandbox-2026-12",
+    "RELAY_ALLOWED_IPS": "[\"140.245.4.242\"]",
     "PASETO_PUBLIC_KEYS_JSON": "{\"keys\":[{\"kid\":\"tiles-lic-sandbox-2026-12\",\"paserk\":\"k4.public.AzME0O_sHRQ8WZM_z1bFERXfh5eqsbDD_GNr3Y1L9bk\",\"status\":\"active\",\"created_at\":\"2026-12-02T19:54:52Z\"}]}"
   },
   "env": {
