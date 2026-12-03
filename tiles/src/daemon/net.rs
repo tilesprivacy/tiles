@@ -81,11 +81,8 @@ pub struct SyncParams {
 
 #[derive(Serialize, Deserialize)]
 pub struct ConnectRemoteInferenceParams {
-    // If provided as DID or ATproto handle
-    pub handle: Option<String>,
-    // If provided as UCAN token
-    pub token: Option<String>,
-    //TODO: maybe add optionl port
+    // Can be a handle (DID) or UCAN token
+    pub connect_param: String,
 }
 
 #[derive(serde::Deserialize, serde::Serialize)]
@@ -329,11 +326,6 @@ pub async fn connect_remote_inference(
     }
 
     if let Some(net_state) = state.network_state.read().await.as_ref() {
-        // if is_connect_to_remote_inference(net_state).await {
-        //     return Err(AppError::AlreadyExists(
-        //         "Already connected to a peer, please disconnect and reconnect".to_string(),
-        //     ));
-        // }
         let endpoint = net_state.endpoint.clone();
 
         let mut token_guard = net_state
@@ -471,6 +463,8 @@ async fn share_remote_inference_ready(
             return Err(AppError::RequestTimeout);
         }
     };
+    let addr = endpoint.addr();
+    log::info!("addr {:?}", addr);
     // This is to make sure we are dealing with the same remote inference clone after the endpoint online check
     if let Some(net_state) = state.network_state.read().await.as_ref() {
         if !net_state.is_endpoint_running
@@ -839,7 +833,7 @@ mod tests {
             .oneshot(
                 Request::post("/v1/tilekit/net/inference/connect")
                     .header("content-type", "application/json")
-                    .body(Body::from(r#"{"token":"invalid"}"#))
+                    .body(Body::from(r#"{"connect_param":"invalid"}"#))
                     .unwrap(),
             )
             .await
@@ -850,7 +844,10 @@ mod tests {
     #[tokio::test]
     async fn test_connect_remote_inference_reports_connected() {
         let host_db = setup_db_conn_v2();
-        create_dummy_user(&host_db.common, Some("did:key:host".to_owned()));
+        create_dummy_user(
+            &host_db.common,
+            Some("did:key:z6MkqkPYU3eUSs7Pg4NsSTNbm9hKZ4MU997wKFbBwt9gD5k5".to_owned()),
+        );
         let host_state = Arc::new(AppState::for_tests());
         do_start_network(host_state.clone(), host_db.common)
             .await
@@ -864,10 +861,13 @@ mod tests {
         .into_response();
         let body = share.into_body().collect().await.unwrap().to_bytes();
         let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
-        let ticket = body["data"]["message"].as_str().unwrap();
+        let _ticket = body["data"]["message"].as_str().unwrap();
 
         let client_db = setup_db_conn_v2();
-        create_dummy_user(&client_db.common, Some("did:key:client".to_owned()));
+        create_dummy_user(
+            &client_db.common,
+            Some("did:key:z6Mkp1F7iJfUaj8Yp9nBNEvL3pCz42QBHtzaV4JQw3xjn5ww".to_owned()),
+        );
         let client_state = Arc::new(AppState::for_tests());
         do_start_network(client_state.clone(), client_db.common)
             .await
@@ -878,7 +878,9 @@ mod tests {
             .oneshot(
                 Request::post("/v1/tilekit/net/inference/connect")
                     .header("content-type", "application/json")
-                    .body(Body::from(json!({ "token": ticket }).to_string()))
+                    .body(Body::from(
+                        json!({ "connect_param": "did:key:z6MkqkPYU3eUSs7Pg4NsSTNbm9hKZ4MU997wKFbBwt9gD5k5"}).to_string(),
+                    ))
                     .unwrap(),
             )
             .await

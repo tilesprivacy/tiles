@@ -28,9 +28,9 @@ pub async fn show_remote_inference_status(api: &DaemonApi) -> Result<()> {
 /// Connects to a peer's remote inference through the daemon and keeps the SSE stream alive
 pub async fn connect_remote_inference(
     api: &DaemonApi,
-    token: &str,
+    connect_param: &str,
 ) -> Result<tokio::task::JoinHandle<()>> {
-    api.connect_remote_inference(token).await
+    api.connect_remote_inference(connect_param).await
 }
 
 /// Disconnects an active remote inference client connection through the daemon

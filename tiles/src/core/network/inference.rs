@@ -500,23 +500,13 @@ async fn process_connect_params(
     conn_params: ConnectRemoteInferenceParams,
     db_conn: tokio_rusqlite::Connection,
 ) -> Result<EndpointId> {
-    // if handle not None, try fetching DID, else error invalid handle
-    // connect expect either or handle or token to be present at a time, not both
-    // if token not None. parse it to delegationToken, add_token, return issuer for endpointId. NEXT PHASE
-    let did = if let Some(handle) = conn_params.handle {
-        db_conn
-            .call(|conn| get_did_from_device_handle(handle, conn))
-            .await
-            .map_err(call_error)?
-    } else {
-        panic!("Expected handle")
-    };
+    let did = db_conn
+        .call(|conn| get_did_from_device_handle(conn_params.connect_param, conn))
+        .await
+        .map_err(call_error)?;
+
     let issuer_pub_key = get_public_key_from_did(&did)?;
 
     let issuer_endpoint_id = PublicKey::from_bytes(&issuer_pub_key)?;
     Ok(issuer_endpoint_id)
-}
-
-pub fn parse_remote_ticket() {
-    
 }

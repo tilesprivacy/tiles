@@ -590,7 +590,7 @@ pub async fn create_endpoint(user: &account::local::User) -> Result<Endpoint> {
         &user.user_id,
         user.username.as_ref().unwrap_or(&user.user_id),
     );
-    if !cfg!(debug_assertions) {
+    if cfg!(debug_assertions) {
         let secret_key = get_app_secret_key(&user.user_id)?;
         Endpoint::builder(presets::N0)
             .user_data_for_address_lookup(UserData::try_from(usr_data.to_string())?)

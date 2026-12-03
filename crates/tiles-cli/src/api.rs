@@ -901,7 +901,7 @@ impl DaemonApi {
     /// Starts sharing local inference over the P2P network, returning the peer ticket
     pub async fn share_remote_inference(&self) -> Result<String> {
         let res = self
-            .post_empty("/v1/tilekit/net/inference/share")
+            .post_json("/v1/tilekit/net/inference/share", &json!({}))
             .send()
             .await
             .context("Could not reach the Tiles daemon")?;
@@ -946,12 +946,12 @@ impl DaemonApi {
     /// `connected` and keeping the stream task alive until the caller aborts it
     pub async fn connect_remote_inference(
         &self,
-        token: &str,
+        connect_param: &str,
     ) -> Result<tokio::task::JoinHandle<()>> {
         let response = self
             .post_json(
                 "/v1/tilekit/net/inference/connect",
-                &json!({ "token": token }),
+                &json!({ "connect_param": connect_param}),
             )
             .send()
             .await
