@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "crates/tiles-cli",
     "crates/tiles-engine",
+    "crates/tiles-license/core",
     "tiles",
 ]
 
