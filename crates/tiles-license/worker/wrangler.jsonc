@@ -1,0 +1,48 @@
+{
+  "name": "tiles-license-sandbox",
+  "account_id": "e531d96572bcfc4edacf957949c536cd",
+  "main": "build/index.js",
+  "compatibility_date": "2026-12-02",
+  "routes": [{ "pattern": "sandbox-license.tiles.run", "custom_domain": true }],
+  "workers_dev": false,
+  "preview_urls": false,
+  "build": {
+    "command": "worker-build --release"
+  },
+  "observability": {
+    "enabled": true
+  },
+  "triggers": {
+    "crons": ["0 * * * *"]
+  },
+  "ratelimits": [
+    {
+      "name": "DEVICE_IP_LIMIT",
+      "namespace_id": "1001",
+      "simple": { "limit": 120, "period": 60 }
+    },
+    {
+      "name": "STATUS_DID_LIMIT",
+      "namespace_id": "1002",
+      "simple": { "limit": 60, "period": 60 }
+    }
+  ],
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "tiles-license-sandbox",
+      "database_id": "3456cdac-3501-4c64-82b8-68de205541cd"
+    }
+  ],
+  "vars": {
+    "ALLOWED_AUTHORITIES": "[\"sandbox-license.tiles.run\"]",
+    "PASETO_ACTIVE_KID": "tiles-lic-sandbox-2026-12",
+    "PASETO_PUBLIC_KEYS_JSON": "{\"keys\":[{\"kid\":\"tiles-lic-sandbox-2026-12\",\"paserk\":\"k4.public.AzME0O_sHRQ8WZM_z1bFERXfh5eqsbDD_GNr3Y1L9bk\",\"status\":\"active\",\"created_at\":\"2026-12-02T19:54:52Z\"}]}"
+  },
+  "env": {
+    "production": {
+      "name": "tiles-license",
+      "routes": []
+    }
+  }
+}

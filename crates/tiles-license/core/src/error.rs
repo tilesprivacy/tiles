@@ -1,9 +1,19 @@
+use http::StatusCode;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ErrorCode {
     InvalidRequest,
     InvalidSignature,
     SignatureExpired,
     InvalidWebhookSignature,
+    NonceReplayed,
+    DeviceNotActivated,
+    NotFound,
+    MethodNotAllowed,
+    LengthRequired,
+    PayloadTooLarge,
+    RateLimited,
+    InternalError,
 }
 
 impl ErrorCode {
@@ -13,6 +23,30 @@ impl ErrorCode {
             Self::InvalidSignature => "invalid_signature",
             Self::SignatureExpired => "signature_expired",
             Self::InvalidWebhookSignature => "invalid_webhook_signature",
+            Self::NonceReplayed => "nonce_replayed",
+            Self::DeviceNotActivated => "device_not_activated",
+            Self::NotFound => "not_found",
+            Self::MethodNotAllowed => "method_not_allowed",
+            Self::LengthRequired => "length_required",
+            Self::PayloadTooLarge => "payload_too_large",
+            Self::RateLimited => "rate_limited",
+            Self::InternalError => "internal_error",
+        }
+    }
+
+    pub fn status(self) -> StatusCode {
+        match self {
+            Self::InvalidRequest => StatusCode::BAD_REQUEST,
+            Self::InvalidSignature
+            | Self::SignatureExpired
+            | Self::InvalidWebhookSignature
+            | Self::NonceReplayed => StatusCode::UNAUTHORIZED,
+            Self::DeviceNotActivated | Self::NotFound => StatusCode::NOT_FOUND,
+            Self::MethodNotAllowed => StatusCode::METHOD_NOT_ALLOWED,
+            Self::LengthRequired => StatusCode::LENGTH_REQUIRED,
+            Self::PayloadTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
+            Self::RateLimited => StatusCode::TOO_MANY_REQUESTS,
+            Self::InternalError => StatusCode::INTERNAL_SERVER_ERROR,
         }
     }
 }
