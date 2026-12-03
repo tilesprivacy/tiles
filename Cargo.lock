@@ -2527,6 +2527,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "hmac-sha256"
+version = "1.1.15"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1ad320b3b96fb2a455a0726d16efe0a5afdbd34b71dea5bc53b05ea057714d4e"
+
+[[package]]
 name = "home"
 version = "0.5.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5999,6 +6005,20 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596"
 
 [[package]]
+name = "standardwebhooks"
+version = "1.4.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3d8e91b686ab7f530cc8a06cd207a718cfcfbb19b5e907a2ea630a64a8f8ffb2"
+dependencies = [
+ "base64 0.23.1",
+ "ed25519-dalek 3.0.0",
+ "hmac-sha256",
+ "http",
+ "thiserror 2.0.21",
+ "time",
+]
+
+[[package]]
 name = "static_assertions"
 version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6324,14 +6344,17 @@ dependencies = [
 name = "tiles-license-core"
 version = "0.1.0"
 dependencies = [
+ "base64 0.23.1",
  "bs58",
  "ed25519-compact",
+ "http",
  "jiff 1.1.0",
  "pasetors",
  "serde",
  "serde_json",
  "sfv",
  "sha2 0.11.3",
+ "standardwebhooks",
  "subtle",
  "thiserror 2.0.21",
  "uuid",

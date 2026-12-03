@@ -4,4 +4,6 @@ pub mod entitlement;
 pub mod error;
 pub mod http_signature;
 pub mod keyset;
+pub mod polar;
+pub mod polar_webhook;
 pub mod token;
