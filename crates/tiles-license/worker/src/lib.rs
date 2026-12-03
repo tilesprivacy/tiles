@@ -1,26 +1,41 @@
+mod activate;
 mod auth;
+mod deactivate;
+mod license;
+mod migrate;
+mod polar;
+mod refresh;
 mod relay;
 mod status;
+mod webhook;
 
 use std::borrow::Cow;
 
 use tiles_license_core::error::ErrorCode;
 use tiles_license_core::keyset::KeySet;
 use worker::{
-    Context, Env, Error, Request, Response, ResponseBuilder, Result, RouteContext, Router,
+    Context, Env, Error, Method, Request, Response, ResponseBuilder, Result, RouteContext, Router,
     ScheduleContext, ScheduledEvent, console_error, console_log, event, query,
 };
 
 const HEALTH: &str = "/health";
 const KEYS: &str = "/.well-known/tiles-licensing-keys.json";
+const ACTIVATE: &str = "/v1/license/activate";
+const REFRESH: &str = "/v1/license/refresh";
+const DEACTIVATE: &str = "/v1/license/deactivate";
 const STATUS: &str = "/v1/license/status";
+const WEBHOOK: &str = "/v1/webhooks/polar";
 const RELAY_ACCESS: &str = "/v1/relay/access";
 const RELAY_ACCESS_BATCH: &str = "/v1/relay/access/batch";
 
 const ALLOWED: &[(&str, &str)] = &[
     (HEALTH, "GET, HEAD"),
     (KEYS, "GET, HEAD"),
+    (ACTIVATE, "POST"),
+    (REFRESH, "POST"),
+    (DEACTIVATE, "POST"),
     (STATUS, "GET"),
+    (WEBHOOK, "POST"),
     (RELAY_ACCESS, "POST"),
     (RELAY_ACCESS_BATCH, "POST"),
 ];
@@ -68,21 +83,28 @@ impl From<Error> for ApiError {
 pub(crate) type ApiResult = std::result::Result<Response, ApiError>;
 
 const PURGE_NONCES: &str = "DELETE FROM nonces WHERE expires_at < ?1";
+// polar's retries end within hours, the rest is debugging history
+const PURGE_WEBHOOK_EVENTS: &str = "DELETE FROM webhook_events WHERE received_at < ?1";
+const WEBHOOK_EVENT_RETENTION_US: i64 = 7 * 24 * 3_600_000_000;
 
 #[event(scheduled)]
 async fn scheduled(event: ScheduledEvent, env: Env, _ctx: ScheduleContext) {
-    if let Err(err) = purge_nonces(&env, event.schedule()).await {
+    let now_us = event.schedule() as i64 * 1000;
+    if let Err(err) = purge(&env, "nonces", PURGE_NONCES, now_us).await {
         console_error!("nonce purge failed: {err}");
+    }
+    let cutoff = now_us - WEBHOOK_EVENT_RETENTION_US;
+    if let Err(err) = purge(&env, "webhook events", PURGE_WEBHOOK_EVENTS, cutoff).await {
+        console_error!("webhook event purge failed: {err}");
     }
 }
 
-async fn purge_nonces(env: &Env, scheduled_ms: f64) -> Result<()> {
-    let cutoff = scheduled_ms as i64 * 1000;
+async fn purge(env: &Env, what: &str, sql: &str, cutoff: i64) -> Result<()> {
     let db = env.d1("DB")?;
-    let result = query!(&db, PURGE_NONCES, cutoff)?.run().await?;
+    let result = query!(&db, sql, cutoff)?.run().await?;
     if let Some(meta) = result.meta()? {
         console_log!(
-            "purged {:?} nonces, rows read {:?}, rows written {:?}",
+            "purged {:?} {what}, rows read {:?}, rows written {:?}",
             meta.changes,
             meta.rows_read,
             meta.rows_written
@@ -92,13 +114,34 @@ async fn purge_nonces(env: &Env, scheduled_ms: f64) -> Result<()> {
 }
 
 #[event(fetch)]
-async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
+async fn fetch(req: Request, env: Env, ctx: Context) -> Result<Response> {
     let path = req.path();
+    // the router can't hand over ctx, and the webhook needs wait_until
+    if path == WEBHOOK {
+        return match req.method() {
+            Method::Post => webhook::polar(req, env, ctx).await,
+            _ => method_not_allowed(&path),
+        };
+    }
     let result = Router::new()
         .get(HEALTH, health)
         .head(HEALTH, health)
         .get(KEYS, keys)
         .head(KEYS, keys)
+        .post_async(ACTIVATE, |req, ctx| {
+            auth::device(req, ctx, &activate::ACTIVATE_DID_LIMIT, activate::activate)
+        })
+        .post_async(REFRESH, |req, ctx| {
+            auth::device(req, ctx, &refresh::REFRESH_DID_LIMIT, refresh::refresh)
+        })
+        .post_async(DEACTIVATE, |req, ctx| {
+            auth::device(
+                req,
+                ctx,
+                &deactivate::DEACTIVATE_DID_LIMIT,
+                deactivate::deactivate,
+            )
+        })
         .get_async(STATUS, |req, ctx| {
             auth::device(req, ctx, &status::STATUS_DID_LIMIT, status::status)
         })

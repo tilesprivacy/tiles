@@ -1,0 +1,60 @@
+{
+  "id": "00000000-0000-4000-8000-000000000002",
+  "created_at": "2026-12-03T13:43:03.098668Z",
+  "modified_at": null,
+  "organization_id": "00000000-0000-4000-8000-000000000003",
+  "user_id": "00000000-0000-4000-8000-000000000004",
+  "customer_id": "00000000-0000-4000-8000-000000000004",
+  "user": {
+    "id": "00000000-0000-4000-8000-000000000004",
+    "email": "customer@example.com",
+    "public_name": "T",
+    "avatar_url": null
+  },
+  "customer": {
+    "id": "00000000-0000-4000-8000-000000000004",
+    "created_at": "2026-12-03T13:42:58.118711Z",
+    "modified_at": "2026-12-03T13:43:02.411013Z",
+    "metadata": {},
+    "external_id": null,
+    "email": "customer@example.com",
+    "email_verified": false,
+    "type": "individual",
+    "name": "Test Customer",
+    "billing_name": null,
+    "billing_address": null,
+    "tax_id": null,
+    "locale": "en",
+    "organization_id": "00000000-0000-4000-8000-000000000003",
+    "default_payment_method_id": null,
+    "deleted_at": null,
+    "first_user_event_at": null,
+    "avatar_url": null
+  },
+  "member_id": "00000000-0000-4000-8000-000000000005",
+  "member": {
+    "id": "00000000-0000-4000-8000-000000000005",
+    "email": "customer@example.com",
+    "external_id": null
+  },
+  "benefit_id": "00000000-0000-4000-8000-000000000006",
+  "key": "TILES_PLUS-00000000-0000-4000-8000-00000000FFFF",
+  "display_key": "****-FFFFFF",
+  "status": "granted",
+  "limit_activations": 5,
+  "usage": 0,
+  "limit_usage": null,
+  "validations": 0,
+  "last_validated_at": null,
+  "expires_at": null,
+  "activations": [
+    {
+      "id": "00000000-0000-4000-8000-000000000001",
+      "license_key_id": "00000000-0000-4000-8000-000000000002",
+      "label": "capture-test-2026-12-03",
+      "meta": {},
+      "created_at": "2026-12-03T13:48:42.700491Z",
+      "modified_at": null
+    }
+  ]
+}

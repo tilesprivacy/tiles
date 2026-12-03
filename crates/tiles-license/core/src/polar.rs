@@ -1,7 +1,7 @@
 use std::fmt;
 
 use jiff::Timestamp;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
@@ -43,10 +43,18 @@ pub struct LicenseKey {
     pub expires_at: Option<Timestamp>,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActivationMeta {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub did: Option<String>,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct ActivationSummary {
     pub id: Uuid,
     pub label: String,
+    #[serde(default)]
+    pub meta: ActivationMeta,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -62,6 +70,8 @@ pub struct Activation {
     pub id: Uuid,
     pub license_key_id: Uuid,
     pub label: String,
+    #[serde(default)]
+    pub meta: ActivationMeta,
     pub license_key: LicenseKey,
 }
 
@@ -90,6 +100,13 @@ impl CustomerState {
         self.granted_benefits
             .iter()
             .any(|grant| grant.benefit_id == benefit_id)
+    }
+
+    pub fn granted_key(&self, benefit_id: Uuid) -> Option<Uuid> {
+        self.granted_benefits
+            .iter()
+            .find(|grant| grant.benefit_id == benefit_id)
+            .and_then(|grant| grant.properties.license_key_id)
     }
 }
 

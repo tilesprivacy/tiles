@@ -12,6 +12,7 @@ serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 subtle = { version = "2.6.1", default-features = false }
 tiles-license-core = { path = "../core" }
+uuid = { version = "1.29.3", default-features = false, features = ["js", "serde", "std", "v7"] }
 worker = { version = "0.9.0", features = ["d1"] }
 
 [workspace]

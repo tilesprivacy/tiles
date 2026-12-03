@@ -16,6 +16,11 @@ pub enum ErrorCode {
     PayloadTooLarge,
     RateLimited,
     InternalError,
+    PolarUpstreamError,
+    ActivationLimitReached,
+    LicenseNotFound,
+    ActivationNotFound,
+    AlreadyActivated,
 }
 
 impl ErrorCode {
@@ -35,6 +40,11 @@ impl ErrorCode {
             Self::PayloadTooLarge => "payload_too_large",
             Self::RateLimited => "rate_limited",
             Self::InternalError => "internal_error",
+            Self::PolarUpstreamError => "polar_upstream_error",
+            Self::ActivationLimitReached => "activation_limit_reached",
+            Self::LicenseNotFound => "license_not_found",
+            Self::ActivationNotFound => "activation_not_found",
+            Self::AlreadyActivated => "already_activated",
         }
     }
 
@@ -46,13 +56,18 @@ impl ErrorCode {
             | Self::InvalidWebhookSignature
             | Self::RelayUnauthorized
             | Self::NonceReplayed => StatusCode::UNAUTHORIZED,
-            Self::LicenseRevoked => StatusCode::FORBIDDEN,
-            Self::DeviceNotActivated | Self::NotFound => StatusCode::NOT_FOUND,
+            Self::LicenseRevoked | Self::ActivationLimitReached => StatusCode::FORBIDDEN,
+            Self::DeviceNotActivated
+            | Self::NotFound
+            | Self::LicenseNotFound
+            | Self::ActivationNotFound => StatusCode::NOT_FOUND,
+            Self::AlreadyActivated => StatusCode::CONFLICT,
             Self::MethodNotAllowed => StatusCode::METHOD_NOT_ALLOWED,
             Self::LengthRequired => StatusCode::LENGTH_REQUIRED,
             Self::PayloadTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
             Self::RateLimited => StatusCode::TOO_MANY_REQUESTS,
             Self::InternalError => StatusCode::INTERNAL_SERVER_ERROR,
+            Self::PolarUpstreamError => StatusCode::BAD_GATEWAY,
         }
     }
 }

@@ -74,7 +74,6 @@ impl Device {
         &self.did
     }
 
-    #[allow(dead_code)]
     pub(crate) fn body(&self) -> &[u8] {
         &self.body
     }
