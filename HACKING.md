@@ -85,6 +85,18 @@ For development,  Tiles expect a `pi` folder under `.tiles_dev/tiles/` (This fol
 
 ## Running Tiles (Development)
 
+On first run, Tiles saves the development database key alongside the databases
+with owner-only permissions. The default location is
+`.tiles_dev/tiles/data/.dev_db_key`, inside the Git-ignored `.tiles_dev/`
+directory. Keep the key file with your databases so later runs can open them.
+
+To override the saved key, set `TILES_DEV_DB_PASSWORD` to a 64-character
+hexadecimal key before starting Tiles. If you already have a development database
+from an older build, set this variable to the original key in every shell that
+starts Tiles. A mismatched key can cause SQLCipher to report
+`file is not a database`. If you no longer have the original key, delete the
+Git-ignored `.tiles_dev/` directory to start with a fresh development database.
+
 Open two terminal windows:
 
 1. **Terminal 1: Start the server**
