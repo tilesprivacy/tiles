@@ -11,7 +11,9 @@ use tiles_license_core::token::SigningKey;
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let [kid, status] = args.as_slice() else {
-        eprintln!("usage: keygen <kid> <active|next> | wrangler secret put PASETO_ACTIVE_SECRET");
+        eprintln!(
+            "usage: keygen <kid> active | wrangler secret put PASETO_ACTIVE_SECRET  (and set PASETO_ACTIVE_KID=<kid>)\n       keygen <kid> next | pass insert -m <entry>  (keep offline until promotion)"
+        );
         exit(2);
     };
     if status != "active" && status != "next" {

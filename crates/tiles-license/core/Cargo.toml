@@ -20,4 +20,5 @@ thiserror = "2.0.21"
 uuid = { version = "1.29.3", default-features = false, features = ["serde"] }
 
 [dev-dependencies]
+url = "2.5.9"
 uuid = { version = "1.29.3", features = ["v7"] }
