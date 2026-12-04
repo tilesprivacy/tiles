@@ -153,7 +153,8 @@ const UPSERT_KEY: &str = "INSERT INTO license_keys (polar_license_key_id, polar_
         display_key = excluded.display_key,
         status = excluded.status,
         limit_activations = excluded.limit_activations,
-        updated_at = excluded.updated_at";
+        updated_at = excluded.updated_at
+    WHERE excluded.updated_at >= license_keys.updated_at";
 
 pub(crate) fn upsert_key(
     db: &D1Database,
@@ -177,8 +178,8 @@ pub(crate) fn upsert_key(
     )
 }
 
-const SET_KEY_STATUS: &str =
-    "UPDATE license_keys SET status = ?2, updated_at = ?3 WHERE polar_license_key_id = ?1";
+const SET_KEY_STATUS: &str = "UPDATE license_keys SET status = ?2, updated_at = ?3
+    WHERE polar_license_key_id = ?1 AND updated_at <= ?3";
 
 pub(crate) fn set_key_status(
     db: &D1Database,

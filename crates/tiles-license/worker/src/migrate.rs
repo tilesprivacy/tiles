@@ -73,7 +73,7 @@ pub(crate) async fn migrate(
             .find(|a| a.meta.did.as_deref() == Some(device.did.as_str()));
         let activation_id = match existing {
             Some(existing) => existing.id,
-            None if used >= limit => break,
+            None if used >= limit => continue,
             None => {
                 let label = device.label.as_deref().unwrap_or(license::DEFAULT_LABEL);
                 match polar.activate(&new_key.key, label, &device.did).await {
@@ -81,7 +81,10 @@ pub(crate) async fn migrate(
                         used += 1;
                         created.id
                     }
-                    Err(PolarError::NotPermitted) => break,
+                    Err(PolarError::NotPermitted) => {
+                        used = limit;
+                        continue;
+                    }
                     Err(err) => return Err(err.into()),
                 }
             }

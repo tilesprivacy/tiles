@@ -83,6 +83,8 @@ impl From<Error> for ApiError {
 pub(crate) type ApiResult = std::result::Result<Response, ApiError>;
 
 const PURGE_NONCES: &str = "DELETE FROM nonces WHERE expires_at < ?1";
+const NONCE_PURGE_MARGIN_US: i64 = 60_000_000;
+const PURGE_ACTIVATION_LOCKS: &str = "DELETE FROM activation_locks WHERE expires_at < ?1";
 // polar's retries end within hours, the rest is debugging history
 const PURGE_WEBHOOK_EVENTS: &str = "DELETE FROM webhook_events WHERE received_at < ?1";
 const WEBHOOK_EVENT_RETENTION_US: i64 = 7 * 24 * 3_600_000_000;
@@ -90,8 +92,12 @@ const WEBHOOK_EVENT_RETENTION_US: i64 = 7 * 24 * 3_600_000_000;
 #[event(scheduled)]
 async fn scheduled(event: ScheduledEvent, env: Env, _ctx: ScheduleContext) {
     let now_us = event.schedule() as i64 * 1000;
-    if let Err(err) = purge(&env, "nonces", PURGE_NONCES, now_us).await {
+    let cutoff = now_us - NONCE_PURGE_MARGIN_US;
+    if let Err(err) = purge(&env, "nonces", PURGE_NONCES, cutoff).await {
         console_error!("nonce purge failed: {err}");
+    }
+    if let Err(err) = purge(&env, "activation locks", PURGE_ACTIVATION_LOCKS, now_us).await {
+        console_error!("activation lock purge failed: {err}");
     }
     let cutoff = now_us - WEBHOOK_EVENT_RETENTION_US;
     if let Err(err) = purge(&env, "webhook events", PURGE_WEBHOOK_EVENTS, cutoff).await {

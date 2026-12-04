@@ -53,3 +53,8 @@ CREATE TABLE nonces (
 ) STRICT, WITHOUT ROWID;
 
 CREATE INDEX idx_nonces_expires_at ON nonces (expires_at);
+
+CREATE TABLE activation_locks (
+    device_did TEXT PRIMARY KEY,
+    expires_at INTEGER NOT NULL
+) STRICT, WITHOUT ROWID;

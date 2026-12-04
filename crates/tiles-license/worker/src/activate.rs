@@ -3,7 +3,7 @@ use tiles_license_core::entitlement::{LicenseKeyStatus, LicenseState, Resolution
 use tiles_license_core::error::ErrorCode;
 use tiles_license_core::polar::{LicenseKey, LicenseKeySecret};
 use uuid::Uuid;
-use worker::{D1Database, RouteContext, query};
+use worker::{D1Database, Error, RouteContext, console_warn, query};
 
 use crate::auth::{Device, Limit};
 use crate::license::{self, Blob, CustomerRow, NewActivation};
@@ -38,9 +38,20 @@ struct Current {
 
 const KNOWN_KEY: &str = "SELECT 1 AS known FROM license_keys WHERE key_hash = ?1";
 
-const RECONCILE: &str = "UPDATE activations SET active = 0, deactivated_at = ?3
+const UNLISTED: &str = "SELECT polar_activation_id AS activation_id FROM activations
     WHERE polar_license_key_id = ?1 AND active = 1
         AND polar_activation_id NOT IN (SELECT value FROM json_each(?2))";
+
+#[derive(Deserialize)]
+struct Unlisted {
+    activation_id: String,
+}
+
+const LOCK: &str = "INSERT INTO activation_locks (device_did, expires_at) VALUES (?1, ?2)
+    ON CONFLICT (device_did) DO UPDATE SET expires_at = excluded.expires_at
+    WHERE activation_locks.expires_at <= ?3";
+const UNLOCK: &str = "DELETE FROM activation_locks WHERE device_did = ?1 AND expires_at = ?2";
+const LOCK_TTL_US: i64 = 30_000_000;
 
 fn invalid(message: impl Into<std::borrow::Cow<'static, str>>) -> ApiError {
     ApiError::new(ErrorCode::InvalidRequest, message)
@@ -88,7 +99,38 @@ struct Bound {
     live: Option<Vec<Uuid>>,
 }
 
+async fn lock(db: &D1Database, did: &str, now: i64, held_until: i64) -> Result<(), ApiError> {
+    let locked = query!(db, LOCK, did, held_until, now)?.run().await?;
+    match locked.meta()?.and_then(|meta| meta.changes) {
+        Some(1) => Ok(()),
+        Some(0) => Err(ApiError::new(
+            ErrorCode::ActivationInProgress,
+            "another activation for this device is in progress",
+        )),
+        changes => {
+            Err(Error::RustError(format!("activation lock changed {changes:?} rows")).into())
+        }
+    }
+}
+
+async fn unlock(db: &D1Database, did: &str, held_until: i64) -> worker::Result<()> {
+    query!(db, UNLOCK, did, held_until)?.run().await?;
+    Ok(())
+}
+
 pub(crate) async fn activate(device: Device, ctx: RouteContext<()>) -> ApiResult {
+    let db = ctx.d1("DB")?;
+    let now = license::now()?.as_microsecond();
+    let held_until = now + LOCK_TTL_US;
+    lock(&db, device.did(), now, held_until).await?;
+    let result = activate_locked(&device, &ctx).await;
+    if let Err(err) = unlock(&db, device.did(), held_until).await {
+        console_warn!("activation unlock failed for {}: {err}", device.did());
+    }
+    result
+}
+
+async fn activate_locked(device: &Device, ctx: &RouteContext<()>) -> ApiResult {
     let request: ActivateRequest =
         serde_json::from_slice(device.body()).map_err(|err| invalid(format!("body: {err}")))?;
     let key = check_key(request.license_key)?;
@@ -160,13 +202,25 @@ pub(crate) async fn activate(device: Device, ctx: RouteContext<()>) -> ApiResult
     }
     if let Some(live) = &bound.live {
         let live: Vec<String> = live.iter().map(Uuid::to_string).collect();
-        statements.push(query!(
+        let unlisted: Vec<Unlisted> = query!(
             &db,
-            RECONCILE,
+            UNLISTED,
             license_key.id.to_string(),
             serde_json::to_string(&live)?,
-            now.as_microsecond(),
-        )?);
+        )?
+        .all()
+        .await?
+        .results()?;
+        for Unlisted { activation_id } in unlisted {
+            let id = license::parse_uuid("activation_id", &activation_id)?;
+            match polar.activation(license_key.id, id).await {
+                Ok(_) => {}
+                Err(PolarError::NotFound) => {
+                    statements.push(license::deactivate(&db, &activation_id, now)?)
+                }
+                Err(_) => console_warn!("reconcile skipped {activation_id}, polar check failed"),
+            }
+        }
     }
     statements.push(license::upsert_activation(
         &db,

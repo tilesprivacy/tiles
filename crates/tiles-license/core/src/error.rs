@@ -21,6 +21,7 @@ pub enum ErrorCode {
     LicenseNotFound,
     ActivationNotFound,
     AlreadyActivated,
+    ActivationInProgress,
 }
 
 impl ErrorCode {
@@ -45,6 +46,7 @@ impl ErrorCode {
             Self::LicenseNotFound => "license_not_found",
             Self::ActivationNotFound => "activation_not_found",
             Self::AlreadyActivated => "already_activated",
+            Self::ActivationInProgress => "activation_in_progress",
         }
     }
 
@@ -61,7 +63,7 @@ impl ErrorCode {
             | Self::NotFound
             | Self::LicenseNotFound
             | Self::ActivationNotFound => StatusCode::NOT_FOUND,
-            Self::AlreadyActivated => StatusCode::CONFLICT,
+            Self::AlreadyActivated | Self::ActivationInProgress => StatusCode::CONFLICT,
             Self::MethodNotAllowed => StatusCode::METHOD_NOT_ALLOWED,
             Self::LengthRequired => StatusCode::LENGTH_REQUIRED,
             Self::PayloadTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
