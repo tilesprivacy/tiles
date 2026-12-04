@@ -1,0 +1,20 @@
+# copy to .dev.vars, it overrides the sandbox vars in wrangler.jsonc for wrangler dev
+# wrangler d1 migrations apply DB --local
+# wrangler dev --local-upstream 127.0.0.1:8787, without it requests carry the sandbox host
+ALLOWED_AUTHORITIES=["127.0.0.1:8787","localhost:8787"]
+
+# cargo run -q -p tiles-license-core --example keygen -- dev-1 active > paseto.secret
+# stdout is the secret, stderr is the key set entry
+PASETO_ACTIVE_KID=dev-1
+PASETO_ACTIVE_SECRET=<contents of paseto.secret>
+PASETO_PUBLIC_KEYS_JSON={"keys":[<keygen stderr line>]}
+
+RELAY_BEARER_TOKEN=devtoken
+RELAY_ALLOWED_IPS=["127.0.0.1"]
+
+# only activate, refresh, deactivate and the webhook talk to polar
+# org and benefit ids default to the tiles sandbox org in wrangler.jsonc
+# POLAR_ACCESS_TOKEN=
+# POLAR_WEBHOOK_SECRET=
+# POLAR_ORGANIZATION_ID=
+# POLAR_LICENSE_BENEFIT_ID=

@@ -1,0 +1,9 @@
+# local dev against wrangler dev, from the repo root:
+# IROH_RELAY_HTTP_BEARER_TOKEN=devtoken cargo run -p tiles-relay -- -c crates/tiles-relay/relay.example.toml
+http_bind_addr = "127.0.0.1:3340"
+
+[access.http]
+url = "http://127.0.0.1:8787/v1/relay/access"
+
+[tiles]
+batch_url = "http://127.0.0.1:8787/v1/relay/access/batch"

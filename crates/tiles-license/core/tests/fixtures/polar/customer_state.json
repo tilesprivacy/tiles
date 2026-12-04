@@ -1,0 +1,63 @@
+{
+  "id": "00000000-0000-4000-8000-000000000004",
+  "created_at": "2026-12-03T13:42:58.118711Z",
+  "modified_at": "2026-12-03T13:43:02.411013Z",
+  "metadata": {},
+  "external_id": null,
+  "email": "customer@example.com",
+  "email_verified": false,
+  "type": "individual",
+  "name": "Test Customer",
+  "billing_name": null,
+  "billing_address": null,
+  "tax_id": null,
+  "locale": "en",
+  "organization_id": "00000000-0000-4000-8000-000000000003",
+  "default_payment_method_id": null,
+  "deleted_at": null,
+  "first_user_event_at": null,
+  "avatar_url": null,
+  "active_subscriptions": [
+    {
+      "id": "00000000-0000-4000-8000-000000000007",
+      "created_at": "2026-12-03T13:43:01.736847Z",
+      "modified_at": null,
+      "custom_field_data": {},
+      "metadata": {},
+      "status": "trialing",
+      "amount": 400,
+      "currency": "usd",
+      "recurring_interval": "month",
+      "current_period_start": "2026-12-03T13:43:01.733223Z",
+      "current_period_end": "2026-12-10T13:42:57.717754Z",
+      "trial_start": "2026-12-03T13:43:01.733223Z",
+      "trial_end": "2026-12-10T13:42:57.717754Z",
+      "cancel_at_period_end": false,
+      "canceled_at": null,
+      "started_at": "2026-12-03T13:43:01.733223Z",
+      "ends_at": null,
+      "product_id": "00000000-0000-4000-8000-000000000008",
+      "discount_id": null,
+      "seats": null,
+      "units": null,
+      "price_id": "00000000-0000-4000-8000-000000000009",
+      "meters": []
+    }
+  ],
+  "granted_benefits": [
+    {
+      "id": "00000000-0000-4000-8000-000000000010",
+      "created_at": "2026-12-03T13:43:03.083463Z",
+      "modified_at": "2026-12-03T13:43:03.112432Z",
+      "granted_at": "2026-12-03T13:43:03.111699Z",
+      "benefit_id": "00000000-0000-4000-8000-000000000006",
+      "benefit_type": "license_keys",
+      "benefit_metadata": {},
+      "properties": {
+        "license_key_id": "00000000-0000-4000-8000-000000000002",
+        "display_key": "****-FFFFFF"
+      }
+    }
+  ],
+  "active_meters": []
+}
