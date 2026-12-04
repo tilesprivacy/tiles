@@ -228,12 +228,16 @@ impl Sig1 {
     }
 }
 
+pub fn method_has_body(method: &str) -> bool {
+    matches!(method, "POST" | "PUT" | "PATCH" | "DELETE")
+}
+
 fn required_components(request: &SignedRequest<'_>) -> Vec<&'static str> {
     let mut required = vec!["@method", "@path", "@authority"];
     if request.query.is_some_and(|q| !q.is_empty()) {
         required.push("@query");
     }
-    if matches!(request.method, "POST" | "PUT" | "DELETE") {
+    if method_has_body(request.method) {
         required.extend(["content-type", "content-digest"]);
     }
     required
@@ -263,24 +267,31 @@ fn check_time(
     if expires <= now {
         return Err(HttpSignatureError::Expired);
     }
+    check_lifetime(created.as_second(), expires.as_second())
+}
+
+fn check_lifetime(created: i64, expires: i64) -> Result<(), HttpSignatureError> {
     if expires <= created {
         return Err(HttpSignatureError::ExpiresBeforeCreated);
     }
-    if expires.duration_since(created) > MAX_LIFETIME {
+    if expires - created > MAX_LIFETIME.as_secs() {
         return Err(HttpSignatureError::LifetimeTooLong);
     }
     Ok(())
+}
+
+fn check_nonce(uuid: Uuid) -> Result<Uuid, HttpSignatureError> {
+    if uuid.get_version() != Some(Version::SortRand) || uuid.get_variant() != Variant::RFC4122 {
+        return Err(HttpSignatureError::InvalidNonce);
+    }
+    Ok(uuid)
 }
 
 fn parse_nonce(nonce: &str) -> Result<Uuid, HttpSignatureError> {
     if nonce.len() != 36 || nonce.bytes().any(|b| b.is_ascii_uppercase()) {
         return Err(HttpSignatureError::InvalidNonce);
     }
-    let uuid = Uuid::try_parse(nonce).map_err(|_| HttpSignatureError::InvalidNonce)?;
-    if uuid.get_version() != Some(Version::SortRand) || uuid.get_variant() != Variant::RFC4122 {
-        return Err(HttpSignatureError::InvalidNonce);
-    }
-    Ok(uuid)
+    check_nonce(Uuid::try_parse(nonce).map_err(|_| HttpSignatureError::InvalidNonce)?)
 }
 
 fn component_value<'a>(
@@ -348,9 +359,10 @@ pub fn sign_request(
     expires: Timestamp,
     nonce: Uuid,
 ) -> Result<SignatureHeaders, HttpSignatureError> {
+    check_lifetime(created.as_second(), expires.as_second())?;
+    let nonce = check_nonce(nonce)?.hyphenated().to_string();
     let components = required_components(request);
     let did = did_from_public_key(&key_pair.pk);
-    let nonce = nonce.hyphenated().to_string();
     let ascii = |value| StringRef::from_str(value).expect("did:key and uuid are plain ascii");
 
     let mut params = String::new();
@@ -574,6 +586,31 @@ mod tests {
             request.sign_with_key(),
             Err(HttpSignatureError::MissingField("content-digest".into()))
         );
+    }
+
+    #[test]
+    fn signing_rejects_what_verify_would() {
+        let key_pair = KeyPair::from_seed(Seed::new(RFC_SEED));
+        let v7 = Uuid::parse_str(NONCE).unwrap();
+        let sign = |created: Timestamp, expires: Timestamp, nonce: Uuid| {
+            TestRequest::get().with(|request| {
+                sign_request(request, &key_pair, created, expires, nonce).map(|_| ())
+            })
+        };
+        let millis = |ms: i64| Timestamp::from_millisecond(ms).unwrap();
+        assert_eq!(
+            sign(at(NOW), at(NOW + 60), Uuid::nil()),
+            Err(HttpSignatureError::InvalidNonce)
+        );
+        assert_eq!(
+            sign(millis(NOW * 1000 + 200), millis(NOW * 1000 + 800), v7),
+            Err(HttpSignatureError::ExpiresBeforeCreated)
+        );
+        assert_eq!(
+            sign(at(NOW), at(NOW + 121), v7),
+            Err(HttpSignatureError::LifetimeTooLong)
+        );
+        assert_eq!(sign(at(NOW), at(NOW + 120), v7), Ok(()));
     }
 
     #[test]
@@ -818,6 +855,12 @@ mod tests {
         assert_eq!(
             TestRequest::get().sign(&no_query).verify(),
             Err(HttpSignatureError::MissingComponent("@query"))
+        );
+        let mut patch = TestRequest::post().sign(&no_digest);
+        patch.method = "PATCH";
+        assert_eq!(
+            patch.verify(),
+            Err(HttpSignatureError::MissingComponent("content-digest"))
         );
     }
 

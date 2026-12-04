@@ -100,13 +100,14 @@ async fn handle(mut req: Request, env: Env, ctx: Context) -> ApiResult {
     ])
     .await?;
 
-    if let Some(new_key) = state.granted_key(benefit_id) {
+    for new_key in state.granted_keys(benefit_id) {
         let rebought: Option<Rebought> =
             query!(&db, REBOUGHT, state.id.to_string(), new_key.to_string())?
                 .first(None)
                 .await?;
         if rebought.is_some_and(|r| r.known_key == 0 && r.devices > 0) {
             ctx.wait_until(run_migration(env, state.id, new_key, benefit_id));
+            break;
         }
     }
     Ok(Response::empty()?)

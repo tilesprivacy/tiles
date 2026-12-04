@@ -3,10 +3,9 @@ use std::net::IpAddr;
 
 use jiff::Timestamp;
 use tiles_license_core::error::ErrorCode;
-use tiles_license_core::http_signature::{SignedRequest, verify_request};
+use tiles_license_core::http_signature::{SignedRequest, method_has_body, verify_request};
 use worker::{
-    Date, Error, Method, Request, Response, Result, RouteContext, console_error, console_warn,
-    query,
+    Date, Error, Request, Response, Result, RouteContext, console_error, console_warn, query,
 };
 
 use crate::{ApiError, ApiResult};
@@ -112,7 +111,7 @@ pub(crate) async fn read_body(
     req: &mut Request,
     max: usize,
 ) -> std::result::Result<Vec<u8>, ApiError> {
-    if !matches!(req.method(), Method::Post | Method::Put | Method::Delete) {
+    if !method_has_body(req.method().as_ref()) {
         return Ok(Vec::new());
     }
     let Some(length) = req.headers().get("content-length")? else {

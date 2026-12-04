@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use jiff::Timestamp;
 use pasetors::Public;
 use pasetors::keys::{AsymmetricPublicKey, AsymmetricSecretKey};
@@ -29,7 +31,8 @@ pub struct Claims {
 
 #[derive(Serialize, Deserialize)]
 struct Footer<'a> {
-    kid: &'a str,
+    #[serde(borrow)]
+    kid: Cow<'a, str>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -95,7 +98,10 @@ impl SigningKey {
 }
 
 fn sign_payload(key: &SigningKey, payload: &[u8]) -> Result<String, TokenError> {
-    let footer = serde_json::to_vec(&Footer { kid: &key.kid }).map_err(|_| TokenError::Sign)?;
+    let footer = serde_json::to_vec(&Footer {
+        kid: Cow::Borrowed(&key.kid),
+    })
+    .map_err(|_| TokenError::Sign)?;
     PublicToken::sign(&key.key, payload, Some(&footer), None).map_err(|_| TokenError::Sign)
 }
 
@@ -110,8 +116,8 @@ fn verify_payload(token: &str, keys: &KeySet) -> Result<String, TokenError> {
     let footer: Footer = serde_json::from_slice(untrusted.untrusted_footer())
         .map_err(|_| TokenError::InvalidFooter)?;
     let key = keys
-        .get(footer.kid)
-        .ok_or_else(|| TokenError::UnknownKid(footer.kid.to_owned()))?;
+        .get(&footer.kid)
+        .ok_or_else(|| TokenError::UnknownKid(footer.kid.into_owned()))?;
     let trusted =
         PublicToken::verify(key, &untrusted, None, None).map_err(|_| TokenError::BadSignature)?;
     Ok(trusted.payload().to_owned())
@@ -241,6 +247,14 @@ mod tests {
         assert!(token.starts_with("v4.public."));
         let claims = verify_token(&token, &rfc_set(), ISSUER, DEVICE, during_validity()).unwrap();
         assert_eq!(claims, spec_claims());
+    }
+
+    #[test]
+    fn round_trips_kid_that_needs_escaping() {
+        let key = SigningKey::from_paserk(r#"tiles"lic\1"#, RFC_SECRET).unwrap();
+        let set = key_set(&[(r#"tiles\"lic\\1"#, RFC_PUBLIC, "active")]);
+        let token = sign_token(&key, &spec_claims()).unwrap();
+        assert!(verify_token(&token, &set, ISSUER, DEVICE, during_validity()).is_ok());
     }
 
     #[test]

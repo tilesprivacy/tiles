@@ -56,8 +56,8 @@ fn parses_customer_state() {
         SubscriptionStatus::Trialing
     );
     assert!(state.benefit_granted(id(BENEFIT_ID)));
-    assert_eq!(state.granted_key(id(BENEFIT_ID)), Some(id(KEY_ID)));
-    assert_eq!(state.granted_key(id(KEY_ID)), None);
+    assert!(state.granted_keys(id(BENEFIT_ID)).eq([id(KEY_ID)]));
+    assert_eq!(state.granted_keys(id(KEY_ID)).next(), None);
 }
 
 #[test]

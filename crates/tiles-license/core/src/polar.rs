@@ -102,17 +102,43 @@ impl CustomerState {
             .any(|grant| grant.benefit_id == benefit_id)
     }
 
-    pub fn granted_key(&self, benefit_id: Uuid) -> Option<Uuid> {
+    pub fn granted_keys(&self, benefit_id: Uuid) -> impl Iterator<Item = Uuid> + '_ {
         self.granted_benefits
             .iter()
-            .find(|grant| grant.benefit_id == benefit_id)
-            .and_then(|grant| grant.properties.license_key_id)
+            .filter(move |grant| grant.benefit_id == benefit_id)
+            .filter_map(|grant| grant.properties.license_key_id)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lists_every_granted_key_of_the_benefit() {
+        let benefit = Uuid::from_u128(1);
+        let grant = |benefit: u128, key: Option<u128>| BenefitGrant {
+            benefit_id: Uuid::from_u128(benefit),
+            properties: GrantProperties {
+                license_key_id: key.map(Uuid::from_u128),
+            },
+        };
+        let state = CustomerState {
+            id: Uuid::from_u128(9),
+            active_subscriptions: Vec::new(),
+            granted_benefits: vec![
+                grant(1, Some(10)),
+                grant(2, Some(20)),
+                grant(1, None),
+                grant(1, Some(11)),
+            ],
+        };
+        assert!(
+            state
+                .granted_keys(benefit)
+                .eq([Uuid::from_u128(10), Uuid::from_u128(11)])
+        );
+    }
 
     #[test]
     fn hashes_fips_vector() {

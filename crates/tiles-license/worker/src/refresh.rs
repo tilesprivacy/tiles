@@ -143,10 +143,11 @@ pub(crate) async fn refresh(device: Device, ctx: RouteContext<()>) -> ApiResult 
         state = sync.state(previous, &mut statements).await?;
     }
     if key_status != LicenseKeyStatus::Granted {
-        let new_key = state
-            .as_ref()
-            .and_then(|(state, _)| state.granted_key(sync.benefit_id))
-            .filter(|key| key.to_string() != row.key_id);
+        let new_key = state.as_ref().and_then(|(state, _)| {
+            state
+                .granted_keys(sync.benefit_id)
+                .find(|key| key.to_string() != row.key_id)
+        });
         if let Some(new_key) = new_key {
             match migrate::migrate(
                 &polar,
