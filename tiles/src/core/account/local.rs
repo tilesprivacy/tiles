@@ -32,7 +32,7 @@ use uuid::Uuid;
 use crate::{
     core::{
         account::{create_identity, get_secret_key, get_signing_key},
-        storage::db::{DBTYPE, Dbconn, get_db_conn},
+        storage::db::{DBTYPE, Dbconn, call_error, get_db_conn},
     },
     daemon::authz::UpdatePeerParams,
     utils::{
@@ -897,9 +897,12 @@ fn save_token<S: Signature>(
 /// Create an invocation token with the delegation tokens
 pub async fn create_invocation_token(
     tokens_delegated: Vec<&str>,
-    conn: Connection,
+    conn: tokio_rusqlite::Connection,
 ) -> Result<String> {
-    let user = get_current_user(&conn)?;
+    let user = conn
+        .call(|conn| get_current_user(conn))
+        .await
+        .map_err(call_error)?;
     let app_name = get_app_name();
     let signing_key = get_signing_key(&app_name, &user.user_id)?;
     let keyexport = KeyExport::from(&signing_key.to_bytes());

@@ -39,7 +39,7 @@ use crate::{
         },
         chats::{SyncOp, create_db_channel, get_last_row_counter},
         network::{self, inference::RemoteInference, ticket::EndpointUserData},
-        storage::db::{DBTYPE, get_db_conn},
+        storage::db::{DBTYPE, call_error, get_db_conn},
     },
     daemon::net::{API_TIMEOUT, NetworkApiEvent},
     utils::{
@@ -571,9 +571,13 @@ async fn verify_invocation_token(auth_token: &str, msg: &NetworkMessage) -> Resu
 // TODO: A utils fn, shld be moved somewhere..
 pub async fn create_auth_invocation_token(
     subject_did: &str,
-    common_conn: tokio_rusqlite::rusqlite::Connection,
+    common_conn: tokio_rusqlite::Connection,
 ) -> Result<String> {
-    let delegated_tokens = fetch_delegated_tokens(subject_did, &common_conn, None)?;
+    let sub_did = subject_did.to_owned();
+    let delegated_tokens = common_conn
+        .call(move |conn| fetch_delegated_tokens(&sub_did, conn, None))
+        .await
+        .map_err(call_error)?;
 
     create_invocation_token(
         delegated_tokens.iter().map(|t| t.token.as_str()).collect(),
@@ -590,6 +594,9 @@ pub async fn create_endpoint(user: &account::local::User) -> Result<Endpoint> {
         &user.user_id,
         user.username.as_ref().unwrap_or(&user.user_id),
     );
+    // TODO: only reason this check if there is to prevent the keychain
+    // popup in dev. Dev key doesnt hav to be in keychain. While creating
+    // the private key, store it in file rather than keychain.
     if cfg!(debug_assertions) {
         let secret_key = get_app_secret_key(&user.user_id)?;
         Endpoint::builder(presets::N0)
@@ -725,7 +732,7 @@ pub async fn initiate_device_linking(link_token: &str, gossip: Gossip) -> Result
     };
 
     // create invocation token
-    let invocation_token = create_invocation_token(vec![link_token], conn).await?;
+    let invocation_token = create_invocation_token(vec![link_token], conn.into()).await?;
 
     let device_link_topic = format!("tiles:{}", delegation_token.did);
     let device_link_topic_id = create_topic_id(&device_link_topic);
@@ -837,7 +844,7 @@ pub async fn sync(
             let (gossip_network_sender, gossip_network_receiver) = gossip_topic.split();
             let (caller_sender, mut caller_recv) = mpsc::channel::<NetworkApiEvent>(10);
 
-            let invocation_token = create_auth_invocation_token(did, common_conn).await?;
+            let invocation_token = create_auth_invocation_token(did, common_conn.into()).await?;
 
             let chat_conn = get_db_conn(&DBTYPE::CHAT)?;
             let last_chat_counter = get_last_row_counter(&chat_conn, did)?;
@@ -1099,7 +1106,8 @@ async fn on_sync_start_event(
             fetch_last_row_counter(&sender_did, &sync_db_channel_sender).await?;
 
         let common_conn = get_db_conn(&DBTYPE::COMMON)?;
-        let invocation_token = create_auth_invocation_token(&msg.from_did, common_conn).await?;
+        let invocation_token =
+            create_auth_invocation_token(&msg.from_did, common_conn.into()).await?;
         let delta_info = NetworkMessage::new(
             &sync_helpers.user,
             msg.is_online,
@@ -1193,7 +1201,7 @@ async fn handle_sync_rejection_by_listener(
 ) -> Result<GossipLoopCode> {
     log::error!("{}", err);
     let common_conn = get_db_conn(&DBTYPE::COMMON)?;
-    let invocation_token = create_auth_invocation_token(&msg.from_did, common_conn).await?;
+    let invocation_token = create_auth_invocation_token(&msg.from_did, common_conn.into()).await?;
 
     let session_id =
         get_sync_session_id(msg).ok_or_else(|| anyhow!("Failed to get sync session_id"))?;
@@ -1310,7 +1318,8 @@ async fn on_sync_send_delta_info(
         recvx.await??;
         info!("Diff applied successfully");
         let common_conn = get_db_conn(&DBTYPE::COMMON)?;
-        let invocation_token = create_auth_invocation_token(&msg.from_did, common_conn).await?;
+        let invocation_token =
+            create_auth_invocation_token(&msg.from_did, common_conn.into()).await?;
         // last_row_counter None means its end of sync relay
         if let Some(row_counter) = last_row_counter {
             // This block will be run by the initiator side

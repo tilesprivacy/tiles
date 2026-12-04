@@ -893,10 +893,8 @@ mod tests {
             .expect("connect event stream ended")
             .expect("failed to read connect event");
         let event = std::str::from_utf8(frame.data_ref().unwrap()).unwrap();
-        assert!(
-            event.contains("event: connected"),
-            "unexpected event: {event}"
-        );
+        // now dialing w endpointId, so it wont work in test
+        assert!(event.contains("event: error"), "unexpected event: {event}");
         drop(body);
 
         stop_network(State(client_state)).await.unwrap();

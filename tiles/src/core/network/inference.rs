@@ -1,6 +1,8 @@
 //! Module for handling networking for remote inference
 
-use anyhow::Result;
+use std::time::Duration;
+
+use anyhow::{Result, anyhow, bail};
 use axum::response::sse::Event;
 use futures_util::TryFutureExt;
 use iroh::{
@@ -25,17 +27,25 @@ use uuid::Uuid;
 
 use crate::{
     core::{
-        account::{get_did_from_public_key, get_public_key_from_did},
+        account::{
+            get_did_from_public_key, get_public_key_from_did,
+            local::{get_current_user, parse_invocation_token, verify_invocation},
+        },
+        network::create_auth_invocation_token,
         storage::db::{DBTYPE, call_error, get_async_db_conn},
     },
     daemon::{
         atproto::event,
-        net::{ConnectRemoteInferenceParams, get_did_from_device_handle},
+        net::{API_TIMEOUT, ConnectRemoteInferenceParams, get_did_from_device_handle},
     },
     utils::config::{PY_PORT, REMOTE_BOUND_PORT},
 };
 
 pub const ALPN: &[u8] = b"remote-inference/v2";
+
+const MAX_REQUEST_LIMIT: usize = 1024;
+const AUTH_ACCEPTED: u8 = 1;
+const AUTH_REJECTED: u8 = 0;
 
 #[derive(Debug)]
 pub struct RemoteInference {
@@ -76,9 +86,23 @@ impl ProtocolHandler for RemoteInference {
         Ok(connection)
     }
     async fn accept(&self, connection: iroh::endpoint::Connection) -> Result<(), AcceptError> {
-        let endpoint_id = connection.remote_id();
-        info!("Accepted connection from endpoint {:?}", endpoint_id);
+        let peer_endpoint_id = connection.remote_id();
+        info!("Accepted connection from endpoint {:?}", peer_endpoint_id);
 
+        let res = match tokio::time::timeout(
+            Duration::from_secs(API_TIMEOUT.into()),
+            authorize_connection(connection.clone(), &peer_endpoint_id),
+        )
+        .await
+        {
+            Err(_err) => {
+                log::error!("Authorization process timedout");
+                Err(ConnectionError::TimedOut.into())
+            }
+            Ok(res) => res,
+        };
+        res?;
+        // also depends on validation, close the connection
         let mut workers = JoinSet::new();
 
         let host_disconnect_token =
@@ -100,7 +124,7 @@ impl ProtocolHandler for RemoteInference {
                             workers.spawn(share(send, recv));
                         }
                         Err(ConnectionError::ApplicationClosed(_) | ConnectionError::LocallyClosed) => {
-                            let conn_did = get_did_from_public_key(endpoint_id.as_bytes());
+                            let conn_did = get_did_from_public_key(peer_endpoint_id.as_bytes());
                             info!("Connection closed with the endpoint {:?}", conn_did);
                             break Ok(());
                         }
@@ -119,6 +143,37 @@ impl ProtocolHandler for RemoteInference {
         };
         workers.shutdown().await;
         result
+    }
+}
+
+async fn authorize_connection(
+    connection: Connection,
+    peer_endpoint_id: &PublicKey,
+) -> Result<(), AcceptError> {
+    let (mut send, mut recv) = connection.accept_bi().await?;
+    let request = recv
+        .read_to_end(MAX_REQUEST_LIMIT)
+        .await
+        .map_err(|_err| ConnectionError::LocallyClosed)?;
+
+    let token = String::from_utf8_lossy(&request).to_string();
+
+    // validate request
+    match verify_invocation_token(&token, peer_endpoint_id.to_owned()).await {
+        Ok(_) => {
+            let accepted_byte = [AUTH_ACCEPTED; 1];
+            send.write_all(&accepted_byte)
+                .await
+                .map_err(|_err| ConnectionError::LocallyClosed)?;
+
+            send.finish()?;
+            Ok(())
+        }
+        Err(err) => {
+            log::error!("{:?}", err);
+            connection.close(AUTH_REJECTED.into(), b"authorization denied");
+            Err(ConnectionError::LocallyClosed.into())
+        }
     }
 }
 
@@ -160,40 +215,8 @@ pub async fn connect(
     disconnect_token: CancellationToken,
     event_sender: Sender<Event>,
 ) -> Result<()> {
-    // TODO: Will add support for UCAN tokens token in nxt phase
-
-    // we need one endpointID (host DID)
-    // - either get from conn_params.handle or issuer of token
-
-    // get_endpoint_id -> try to get from handles. If not
-    // then try to decode the token and the issuer from it.
-    //
-    // We also need invocation token
-    // - I think once we add the token, we can use same function of creating
-    // invocationt token.
-    //
-    //
-    // if handle not None, try fetching DID, else error invalid handle
-    // connect expect either or handle or token to be present at a time, not both
-    // if token not None. parse it to delegationToken, add_token, return issuer for endpointId
-    //
-    //
-
-    // let ticket: EndpointTicket = match token.parse() {
-    //     Ok(endpoint_ticket) => endpoint_ticket,
-    //     Err(err) => {
-    //         handle_inference_error(
-    //             &event_sender,
-    //             "Failed to parse the ticket",
-    //             &err.to_string(),
-    //         )
-    //         .await;
-    //         anyhow::bail!(err);
-    //     }
-    // };
-
     let common_db = get_async_db_conn(&DBTYPE::COMMON)?;
-    let endpoint_id = process_connect_params(conn_params, common_db.clone())
+    let (endpoint_id, subject_did) = process_connect_params(conn_params, common_db.clone())
         .or_else(|err| async {
             handle_inference_error(
                 &event_sender,
@@ -205,22 +228,20 @@ pub async fn connect(
         })
         .await?;
 
-    let addr = format!("127.0.0.1:{}", REMOTE_BOUND_PORT);
-
-    // Open a TCP connection locally
-    let local_tcp_listener = match TcpListener::bind(addr).await {
-        Ok(listener) => listener,
-        Err(err) => {
+    let invocation_token = get_invocation_token(&subject_did, common_db.clone())
+        .or_else(|err| async {
             handle_inference_error(
                 &event_sender,
-                "Failed to bind at TCP port",
+                "Failed to generate an authorization token",
                 &err.to_string(),
             )
             .await;
-            anyhow::bail!(err);
-        }
-    };
+            Err(err)
+        })
+        .await?;
 
+    let token_bytes = invocation_token.as_bytes();
+    info!("Connecting to peer..");
     // Establish connection with peer
     let connection = match endpoint.connect(endpoint_id, ALPN).await {
         Ok(conn) => {
@@ -239,6 +260,29 @@ pub async fn connect(
                 endpoint_id
             );
             handle_inference_error(&event_sender, &err_reason, &err.to_string()).await;
+            anyhow::bail!(err);
+        }
+    };
+    info!("Authorizing with the peer");
+    request_auth_to_host(connection.clone(), token_bytes)
+        .or_else(|err| async {
+            handle_inference_error(&event_sender, "Authorization failed", &err.to_string()).await;
+            Err(err)
+        })
+        .await?;
+
+    let addr = format!("127.0.0.1:{}", REMOTE_BOUND_PORT);
+
+    // Open a TCP connection locally
+    let local_tcp_listener = match TcpListener::bind(addr).await {
+        Ok(listener) => listener,
+        Err(err) => {
+            handle_inference_error(
+                &event_sender,
+                "Failed to bind at TCP port",
+                &err.to_string(),
+            )
+            .await;
             anyhow::bail!(err);
         }
     };
@@ -496,10 +540,11 @@ async fn handle_inference_error(event_sender: &Sender<Event>, err_reason: &str, 
     let _ = event_sender.send(event("error", data)).await;
 }
 
+/// Returns the EndpointId and the corresponding DID of it
 async fn process_connect_params(
     conn_params: ConnectRemoteInferenceParams,
     db_conn: tokio_rusqlite::Connection,
-) -> Result<EndpointId> {
+) -> Result<(EndpointId, String)> {
     let did = db_conn
         .call(|conn| get_did_from_device_handle(conn_params.connect_param, conn))
         .await
@@ -508,5 +553,43 @@ async fn process_connect_params(
     let issuer_pub_key = get_public_key_from_did(&did)?;
 
     let issuer_endpoint_id = PublicKey::from_bytes(&issuer_pub_key)?;
-    Ok(issuer_endpoint_id)
+    Ok((issuer_endpoint_id, did))
+}
+
+async fn get_invocation_token(
+    sub_did: &str,
+    db_conn: tokio_rusqlite::Connection,
+) -> Result<String> {
+    create_auth_invocation_token(sub_did, db_conn).await
+}
+
+async fn verify_invocation_token(auth_token: &str, peer_id: PublicKey) -> Result<()> {
+    let invocation = parse_invocation_token(auth_token)?;
+    let conn = get_async_db_conn(&DBTYPE::COMMON)?;
+    let user = conn
+        .call(|conn| get_current_user(conn))
+        .await
+        .map_err(call_error)?;
+    let peer_did = get_did_from_public_key(peer_id.as_bytes())?;
+    if invocation.issuer().as_str() != peer_did || invocation.audience().as_str() != user.user_id {
+        return Err(anyhow!("Invocation token not belong to sender"));
+    }
+    verify_invocation(invocation).await
+}
+
+async fn request_auth_to_host(connection: Connection, token_bytes: &[u8]) -> Result<()> {
+    let (mut send, mut recv) = connection.open_bi().await?;
+    send.write_all(token_bytes).await?;
+    send.finish()?;
+
+    let mut status = [0u8; 1];
+    match recv.read_exact(&mut status).await {
+        Ok(()) if status[0] == AUTH_ACCEPTED => Ok(()),
+        Ok(_) => bail!("Authorization failed due to invalid code"),
+        // TODO: can differentiate w other error, once log how the invlaid error looks like
+        Err(err) => {
+            log::error!("{:?}", err);
+            bail!("Invalid auth token")
+        }
+    }
 }
