@@ -89,12 +89,15 @@ async fn main() -> Result<()> {
         .run(),
     );
 
-    tokio::select! {
+    let exited = tokio::select! {
         biased;
-        _ = tokio::signal::ctrl_c() => (),
-        _ = relay.join() => (),
-    }
+        _ = tokio::signal::ctrl_c() => None,
+        exited = relay.join() => Some(exited),
+    };
     sweeper.abort();
-    relay.shutdown().await?;
+    match exited {
+        None => relay.shutdown().await?,
+        Some(exited) => exited.std_context("relay supervisor panicked")??,
+    }
     Ok(())
 }

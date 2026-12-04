@@ -100,8 +100,6 @@ struct TlsConfig {
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Limits {
-    accept_conn_limit: Option<f64>,
-    accept_conn_burst: Option<usize>,
     client: Option<PerClientRateLimitConfig>,
 }
 
@@ -154,6 +152,8 @@ mod defaults {
     }
 }
 
+const MAX_BATCH_CHUNK: usize = 15_000;
+
 fn relay_urls<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> std::result::Result<Option<relay::RelayUrls>, D::Error> {
@@ -201,7 +201,12 @@ impl Config {
     }
 
     fn from_str(text: &str) -> Result<Self> {
-        toml::from_str(text).std_context("config must be valid toml")
+        let cfg: Self = toml::from_str(text).std_context("config must be valid toml")?;
+        ensure_any!(
+            cfg.tiles.batch_chunk.get() <= MAX_BATCH_CHUNK,
+            "batch_chunk must be at most {MAX_BATCH_CHUNK}, the worker caps batch bodies at 1 MiB"
+        );
+        Ok(cfg)
     }
 
     fn http_bind_addr(&self) -> SocketAddr {
@@ -354,8 +359,6 @@ fn limits(limits: &Limits) -> Result<relay::Limits> {
         None => None,
     };
     let mut out = relay::Limits::default();
-    out.accept_conn_limit = limits.accept_conn_limit;
-    out.accept_conn_burst = limits.accept_conn_burst;
     out.client_rx = client_rx;
     Ok(out)
 }
@@ -446,6 +449,8 @@ mod tests {
             &format!("min_protocol_versoin = \"iroh-relay-v3\"\n{BASE}"),
             &BASE.replace("[tiles]", "[tiles]\nsweep_interval_secs = 0"),
             &BASE.replace("[tiles]", "[tiles]\nbatch_chunk = 0"),
+            &BASE.replace("[tiles]", "[tiles]\nbatch_chunk = 15001"),
+            &format!("{BASE}\n[limits]\naccept_conn_limit = 10.0"),
             &format!("{BASE}\n[access.allowlist]"),
         ] {
             assert!(Config::from_str(bad).is_err(), "{bad}");
