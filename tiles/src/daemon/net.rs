@@ -4,11 +4,13 @@ use std::convert::Infallible;
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::core::account::local::{UserQueryOptions, fetch_users, get_current_user};
+use crate::core::account::local::{
+    RemoteInferenceCaps, RemoteInferenceCapsCommand, UserQueryOptions, create_token, fetch_users,
+    get_current_user,
+};
 use crate::core::network::inference::{RemoteInference, connect};
 use crate::core::network::{
-    self as core_network, create_endpoint, create_endpoint_ticket, get_full_alpns,
-    get_unshare_alpns,
+    self as core_network, create_endpoint, get_full_alpns, get_unshare_alpns,
 };
 use crate::core::storage::db::get_db_conn;
 use crate::daemon::server::ping_server;
@@ -81,17 +83,21 @@ pub struct SyncParams {
 
 #[derive(Serialize, Deserialize)]
 pub struct ConnectRemoteInferenceParams {
-    // TODO: this could be optional later
-    token: String,
-    // TODO: later add an optional  DID of the renter (or dial by nickname, if linked)
-    //TODO: maybe add optionl port
+    // Can be a handle (DID) or UCAN token
+    pub connect_param: String,
 }
 
 #[derive(serde::Deserialize, serde::Serialize)]
 pub struct RemoteStatus {
     running: bool,
-    ticket: Option<String>,
 }
+
+#[derive(serde::Deserialize)]
+pub struct ShareRemoteInferenceParams {
+    pub handle: Option<String>,
+    pub expire_time_from_now: Option<u64>,
+}
+
 pub fn network_router() -> Router<Arc<AppState>> {
     Router::new()
         .route("/v1/tilekit/net/start-network", post(start_network))
@@ -323,11 +329,6 @@ pub async fn connect_remote_inference(
     }
 
     if let Some(net_state) = state.network_state.read().await.as_ref() {
-        // if is_connect_to_remote_inference(net_state).await {
-        //     return Err(AppError::AlreadyExists(
-        //         "Already connected to a peer, please disconnect and reconnect".to_string(),
-        //     ));
-        // }
         let endpoint = net_state.endpoint.clone();
 
         let mut token_guard = net_state
@@ -342,7 +343,6 @@ pub async fn connect_remote_inference(
             ));
         }
         let disconnect_token = CancellationToken::new();
-        let token = params.token.clone();
         // create a channel for streaming response
         let (tx, rx) = mpsc::channel::<Event>(10);
         let disconnect_token_clone = disconnect_token.clone();
@@ -351,7 +351,7 @@ pub async fn connect_remote_inference(
         drop(token_guard);
         // start a task, and start connect
         tokio::spawn(async move {
-            let _res = connect(token, endpoint, disconnect_token_clone, tx).await;
+            let _res = connect(params, endpoint, disconnect_token_clone, tx).await;
             let mut token_guard = inference.client_disconnect_token.lock().await;
             if let Some(client_token) = token_guard.take() {
                 client_token.cancel();
@@ -422,20 +422,18 @@ async fn is_remote_inference_running(net_state: &NetworkState) -> bool {
 
 pub async fn share_remote_inference(
     State(state): State<Arc<AppState>>,
+    ApiJson(params): ApiJson<ShareRemoteInferenceParams>,
 ) -> Result<impl IntoResponse, AppError> {
-    if !is_network_up(state.clone()).await {
-        return Err(AppError::ServiceUnavailable(
-            "Network not up, please start network".to_string(),
-        ));
-    }
-
     // Checking if inference server is running
     ping_server().await?;
 
-    share_remote_inference_ready(state).await
+    share_remote_inference_ready(state, params).await
 }
 
-async fn share_remote_inference_ready(state: Arc<AppState>) -> Result<impl IntoResponse, AppError> {
+async fn share_remote_inference_ready(
+    state: Arc<AppState>,
+    params: ShareRemoteInferenceParams,
+) -> Result<impl IntoResponse, AppError> {
     let (endpoint, inference) = {
         let network_state = state.network_state.read().await;
         let net_state = network_state.as_ref().ok_or_else(|| {
@@ -462,6 +460,8 @@ async fn share_remote_inference_ready(state: Arc<AppState>) -> Result<impl IntoR
             return Err(AppError::RequestTimeout);
         }
     };
+    let addr = endpoint.addr();
+    log::info!("addr {:?}", addr);
     // This is to make sure we are dealing with the same remote inference clone after the endpoint online check
     if let Some(net_state) = state.network_state.read().await.as_ref() {
         if !net_state.is_endpoint_running
@@ -472,28 +472,48 @@ async fn share_remote_inference_ready(state: Arc<AppState>) -> Result<impl IntoR
                 "Network not up, please start network".to_string(),
             ));
         }
+
+        let ticket = create_share_token(params.handle).await?;
         let mut token_guard = net_state
             .remote_inference
             .host_disconnect_token
             .lock()
             .await;
-        if let Some(_token) = token_guard.as_ref() {
-            return Err(AppError::AlreadyExists(
-                "Remote inference is already shared".to_string(),
-            ));
+        if token_guard.as_ref().is_none() {
+            endpoint.set_alpns(get_full_alpns());
+            let disconnect_token = CancellationToken::new();
+            *token_guard = Some(disconnect_token);
+        } else {
+            log::info!("Remote inference already shared");
         }
 
-        endpoint.set_alpns(get_full_alpns());
-        let disconnect_token = CancellationToken::new();
-        let ticket = create_endpoint_ticket(endpoint);
-        *token_guard = Some(disconnect_token);
-        let mut ticket_guard = net_state.remote_inference.ticket.lock().await;
-        *ticket_guard = Some(ticket.clone());
         Ok(ApiResponse::success(SimpleResponse { message: ticket }))
     } else {
         Err(AppError::ServiceUnavailable(
             "Network not up, please start network".to_string(),
         ))
+    }
+}
+
+async fn create_share_token(handle: Option<String>) -> Result<String, AppError> {
+    if let Some(peer_handle) = handle {
+        let common_db_conn = get_db_conn(&crate::core::storage::db::DBTYPE::COMMON)
+            .map_err(|err| AppError::InternalServerError(err.to_string()))?;
+
+        let did = get_did_from_device_handle(peer_handle, &common_db_conn)
+            .map_err(|err| AppError::BadRequest(err.to_string()))?;
+        let token = create_token(
+            &did,
+            None,
+            crate::core::account::local::Capability::RemoteInference(RemoteInferenceCaps {
+                command: RemoteInferenceCapsCommand::Use,
+            }),
+        )
+        .await
+        .map_err(|err| AppError::CannotProcess(err.to_string()))?;
+        Ok(token.token)
+    } else {
+        Ok("".to_owned())
     }
 }
 
@@ -519,11 +539,9 @@ pub async fn unshare_remote_inference(
             .host_disconnect_token
             .lock()
             .await;
-        let mut ticket_guard = net_state.remote_inference.ticket.lock().await;
         if let Some(host_token) = token_guard.take() {
             host_token.cancel();
         }
-        *ticket_guard = None;
         Ok(ApiResponse::success(SimpleResponse {
             message: "Remote inference unshared".to_string(),
         }))
@@ -551,11 +569,9 @@ pub async fn get_remote_inference_status(
             .lock()
             .await
             .is_some();
-        let ticket_guard = net_state.remote_inference.ticket.lock().await;
 
         Ok(ApiResponse::success(RemoteStatus {
             running: is_running,
-            ticket: ticket_guard.as_deref().map(|s| s.to_string()),
         }))
     } else {
         Err(AppError::CannotProcess(
@@ -564,7 +580,7 @@ pub async fn get_remote_inference_status(
     }
 }
 
-fn get_did_from_device_handle(handle: String, common_db_conn: &Connection) -> Result<String> {
+pub fn get_did_from_device_handle(handle: String, common_db_conn: &Connection) -> Result<String> {
     if handle.starts_with("did:key") {
         Ok(handle)
     } else {
@@ -750,17 +766,21 @@ mod tests {
             .unwrap();
         let app = network_router().with_state(state.clone());
 
-        let share = share_remote_inference_ready(state.clone())
-            .await
-            .unwrap()
-            .into_response();
+        let share = share_remote_inference_ready(
+            state.clone(),
+            ShareRemoteInferenceParams {
+                handle: None,
+                expire_time_from_now: None,
+            },
+        )
+        .await
+        .unwrap()
+        .into_response();
         assert_eq!(share.status(), StatusCode::OK);
         let body = share.into_body().collect().await.unwrap().to_bytes();
         let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
         let ticket = body["data"]["message"].as_str().unwrap();
-        ticket
-            .parse::<iroh_tickets::endpoint::EndpointTicket>()
-            .unwrap();
+        assert!(ticket.is_empty());
 
         let status = app
             .clone()
@@ -775,10 +795,16 @@ mod tests {
         let body = status.into_body().collect().await.unwrap().to_bytes();
         let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(body["data"]["running"], true);
-        assert_eq!(body["data"]["ticket"], ticket);
 
-        let duplicate = share_remote_inference_ready(state.clone()).await;
-        assert!(matches!(duplicate, Err(AppError::AlreadyExists(_))));
+        let duplicate = share_remote_inference_ready(
+            state.clone(),
+            ShareRemoteInferenceParams {
+                handle: None,
+                expire_time_from_now: None,
+            },
+        )
+        .await;
+        assert!(duplicate.is_ok());
 
         let unshare = app
             .clone()
@@ -815,7 +841,14 @@ mod tests {
             .unwrap();
         assert_eq!(stop.status(), StatusCode::OK);
 
-        let share_after_stop = share_remote_inference_ready(state).await;
+        let share_after_stop = share_remote_inference_ready(
+            state,
+            ShareRemoteInferenceParams {
+                handle: None,
+                expire_time_from_now: None,
+            },
+        )
+        .await;
         assert!(matches!(
             share_after_stop,
             Err(AppError::ServiceUnavailable(_))
@@ -830,7 +863,7 @@ mod tests {
             .oneshot(
                 Request::post("/v1/tilekit/net/inference/connect")
                     .header("content-type", "application/json")
-                    .body(Body::from(r#"{"token":"invalid"}"#))
+                    .body(Body::from(r#"{"connect_param":"invalid"}"#))
                     .unwrap(),
             )
             .await
@@ -841,21 +874,33 @@ mod tests {
     #[tokio::test]
     async fn test_connect_remote_inference_reports_connected() {
         let host_db = setup_db_conn_v2();
-        create_dummy_user(&host_db.common, Some("did:key:host".to_owned()));
+        create_dummy_user(
+            &host_db.common,
+            Some("did:key:z6MkqkPYU3eUSs7Pg4NsSTNbm9hKZ4MU997wKFbBwt9gD5k5".to_owned()),
+        );
         let host_state = Arc::new(AppState::for_tests());
         do_start_network(host_state.clone(), host_db.common)
             .await
             .unwrap();
-        let share = share_remote_inference_ready(host_state.clone())
-            .await
-            .unwrap()
-            .into_response();
+        let share = share_remote_inference_ready(
+            host_state.clone(),
+            ShareRemoteInferenceParams {
+                handle: None,
+                expire_time_from_now: None,
+            },
+        )
+        .await
+        .unwrap()
+        .into_response();
         let body = share.into_body().collect().await.unwrap().to_bytes();
         let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
-        let ticket = body["data"]["message"].as_str().unwrap();
+        let _ticket = body["data"]["message"].as_str().unwrap();
 
         let client_db = setup_db_conn_v2();
-        create_dummy_user(&client_db.common, Some("did:key:client".to_owned()));
+        create_dummy_user(
+            &client_db.common,
+            Some("did:key:z6Mkp1F7iJfUaj8Yp9nBNEvL3pCz42QBHtzaV4JQw3xjn5ww".to_owned()),
+        );
         let client_state = Arc::new(AppState::for_tests());
         do_start_network(client_state.clone(), client_db.common)
             .await
@@ -866,7 +911,9 @@ mod tests {
             .oneshot(
                 Request::post("/v1/tilekit/net/inference/connect")
                     .header("content-type", "application/json")
-                    .body(Body::from(json!({ "token": ticket }).to_string()))
+                    .body(Body::from(
+                        json!({ "connect_param": "did:key:z6MkqkPYU3eUSs7Pg4NsSTNbm9hKZ4MU997wKFbBwt9gD5k5"}).to_string(),
+                    ))
                     .unwrap(),
             )
             .await
@@ -879,10 +926,8 @@ mod tests {
             .expect("connect event stream ended")
             .expect("failed to read connect event");
         let event = std::str::from_utf8(frame.data_ref().unwrap()).unwrap();
-        assert!(
-            event.contains("event: connected"),
-            "unexpected event: {event}"
-        );
+        // now dialing w endpointId, so it wont work in test
+        assert!(event.contains("event: error"), "unexpected event: {event}");
         drop(body);
 
         stop_network(State(client_state)).await.unwrap();

@@ -449,8 +449,11 @@ struct RemoteArgs {
 
 #[derive(Debug, Subcommand)]
 enum RemoteCommands {
-    /// Share your inference to the world
-    Share,
+    /// Share your inference, if handle given will generate an auth token for the peer to use it
+    Share {
+        handle: Option<String>,
+        timeout_seconds: Option<u64>,
+    },
 
     /// Unshare the your remote inference
     Unshare,
@@ -637,8 +640,15 @@ pub async fn main() -> Result<(), Box<dyn Error>> {
         Some(Commands::Sync(SyncCommands::Remote(remote_args))) => {
             let api = daemon_api().await?;
             match remote_args.command {
-                RemoteCommands::Share => {
-                    tiles_cli::share_remote_inference(&api).await?;
+                RemoteCommands::Share {
+                    handle,
+                    timeout_seconds,
+                } => {
+                    let params = tiles_cli::RemoteInferenceShare {
+                        handle,
+                        expire_time_from_now: timeout_seconds,
+                    };
+                    tiles_cli::share_remote_inference(&api, params).await?;
                 }
                 RemoteCommands::Unshare => {
                     tiles_cli::unshare_remote_inference(&api).await?;
