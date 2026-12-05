@@ -2,11 +2,11 @@
 
 use anyhow::Result;
 
-use crate::api::{DaemonApi, RemoteInferenceStatus};
+use crate::api::{DaemonApi, RemoteInferenceShare, RemoteInferenceStatus};
 
 /// `tiles remote share`: shares local inference through the daemon and prints the peer command
-pub async fn share_remote_inference(api: &DaemonApi, handle: Option<String>) -> Result<()> {
-    let ticket = api.share_remote_inference(handle).await?;
+pub async fn share_remote_inference(api: &DaemonApi, params: RemoteInferenceShare) -> Result<()> {
+    let ticket = api.share_remote_inference(params).await?;
     println!("{}", share_remote_output(&ticket));
     Ok(())
 }

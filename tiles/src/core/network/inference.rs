@@ -596,9 +596,9 @@ async fn verify_invocation_token(auth_token: &str, peer_id: PublicKey) -> Result
         .map_err(call_error)?;
     let peer_did = get_did_from_public_key(peer_id.as_bytes())?;
     info!("peer id in inv verification {}", peer_did);
-    // if invocation.issuer().as_str() != peer_did || invocation.subject().as_str() != user.user_id {
-    //     return Err(anyhow!("Invocation issuer or subject is wrong"));
-    // }
+    if invocation.issuer().as_str() != peer_did || invocation.subject().as_str() != user.user_id {
+        bail!("Invocation issuer or subject is wrong");
+    }
     verify_invocation(invocation).await
 }
 

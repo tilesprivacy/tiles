@@ -95,6 +95,7 @@ pub struct RemoteStatus {
 #[derive(serde::Deserialize)]
 pub struct ShareRemoteInferenceParams {
     pub handle: Option<String>,
+    pub expire_time_from_now: Option<u64>,
 }
 
 pub fn network_router() -> Router<Arc<AppState>> {
@@ -767,7 +768,10 @@ mod tests {
 
         let share = share_remote_inference_ready(
             state.clone(),
-            ShareRemoteInferenceParams { handle: None },
+            ShareRemoteInferenceParams {
+                handle: None,
+                expire_time_from_now: None,
+            },
         )
         .await
         .unwrap()
@@ -794,7 +798,10 @@ mod tests {
 
         let duplicate = share_remote_inference_ready(
             state.clone(),
-            ShareRemoteInferenceParams { handle: None },
+            ShareRemoteInferenceParams {
+                handle: None,
+                expire_time_from_now: None,
+            },
         )
         .await;
         assert!(duplicate.is_ok());
@@ -834,8 +841,14 @@ mod tests {
             .unwrap();
         assert_eq!(stop.status(), StatusCode::OK);
 
-        let share_after_stop =
-            share_remote_inference_ready(state, ShareRemoteInferenceParams { handle: None }).await;
+        let share_after_stop = share_remote_inference_ready(
+            state,
+            ShareRemoteInferenceParams {
+                handle: None,
+                expire_time_from_now: None,
+            },
+        )
+        .await;
         assert!(matches!(
             share_after_stop,
             Err(AppError::ServiceUnavailable(_))
@@ -871,7 +884,10 @@ mod tests {
             .unwrap();
         let share = share_remote_inference_ready(
             host_state.clone(),
-            ShareRemoteInferenceParams { handle: None },
+            ShareRemoteInferenceParams {
+                handle: None,
+                expire_time_from_now: None,
+            },
         )
         .await
         .unwrap()

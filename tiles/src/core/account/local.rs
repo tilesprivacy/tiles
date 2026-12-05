@@ -1,6 +1,6 @@
 //! Local Account
 // Stuff related to account and identity system
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow, bail};
 
 use cid::Cid;
 use dialog_credentials::{DidKeyResolver, Ed25519Signer, KeyExport};
@@ -1295,19 +1295,16 @@ pub async fn create_auth_invocation_token(
                         &delegation_token_bytes,
                     )
                     .map_err(|err| anyhow!("decode err {:?}", err))
-                    .and_then(|delegation| {
-                        Ok(is_valid_delegation_for_invocation_command(
-                            &delegation,
-                            &capability,
-                        ))
+                    .map(|delegation| {
+                        is_valid_delegation_for_invocation_command(&delegation, &capability)
                     })
                 });
-            if let Ok(valid) = res { valid } else { false }
+            res.unwrap_or_default()
         })
         .collect::<Vec<&Token>>();
 
     if valid_delegated_tokens.is_empty() {
-        return Err(anyhow!("No delegations available for this invocation"));
+        bail!("No delegations available for this invocation");
     } else {
         create_invocation_token(
             vec![valid_delegated_tokens[0].token.as_str()],
@@ -1327,7 +1324,7 @@ fn is_valid_delegation_for_invocation_command(
     let inv_cmds = invocation_capability.commands();
 
     let is_time_valid = TimeRange::from(delegation).check(&Timestamp::now()).is_ok();
-    inv_cmds.starts_with(&del_cmds) && is_time_valid
+    inv_cmds.starts_with(del_cmds) && is_time_valid
 }
 
 #[cfg(test)]
