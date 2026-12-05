@@ -5,8 +5,8 @@ use anyhow::Result;
 use crate::api::{DaemonApi, RemoteInferenceStatus};
 
 /// `tiles remote share`: shares local inference through the daemon and prints the peer command
-pub async fn share_remote_inference(api: &DaemonApi) -> Result<()> {
-    let ticket = api.share_remote_inference().await?;
+pub async fn share_remote_inference(api: &DaemonApi, handle: Option<String>) -> Result<()> {
+    let ticket = api.share_remote_inference(handle).await?;
     println!("{}", share_remote_output(&ticket));
     Ok(())
 }
@@ -41,15 +41,19 @@ pub async fn disconnect_remote_inference(api: &DaemonApi) -> Result<()> {
 }
 
 fn share_remote_output(ticket: &str) -> String {
-    format!("\nUse `tiles run --remote {ticket}` on the other peer")
+    let output = "Remote inference is shared".to_owned();
+    if !ticket.is_empty() {
+        format!(
+            "{}\nUse `tiles run --remote {ticket}` on the other peer",
+            output
+        )
+    } else {
+        output
+    }
 }
 
 fn remote_status_output(status: &RemoteInferenceStatus) -> String {
-    format!(
-        "running: {}\nTicket: {}",
-        status.running,
-        status.ticket.as_deref().unwrap_or_default()
-    )
+    format!("running: {}", status.running)
 }
 
 #[cfg(test)]
@@ -60,25 +64,19 @@ mod tests {
     fn share_output_includes_remote_run_command() {
         assert_eq!(
             share_remote_output("ticket-abc"),
-            "\nUse `tiles run --remote ticket-abc` on the other peer"
+            "Remote inference is shared\nUse `tiles run --remote ticket-abc` on the other peer"
         );
     }
 
     #[test]
     fn status_output_prints_running_flag_and_optional_ticket() {
         assert_eq!(
-            remote_status_output(&RemoteInferenceStatus {
-                running: true,
-                ticket: Some("ticket-abc".to_owned()),
-            }),
-            "running: true\nTicket: ticket-abc"
+            remote_status_output(&RemoteInferenceStatus { running: true }),
+            "running: true"
         );
         assert_eq!(
-            remote_status_output(&RemoteInferenceStatus {
-                running: false,
-                ticket: None,
-            }),
-            "running: false\nTicket: "
+            remote_status_output(&RemoteInferenceStatus { running: false }),
+            "running: false"
         );
     }
 }

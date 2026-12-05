@@ -228,7 +228,6 @@ pub(crate) const CLIENT_HEADER: &str = "x-tiles-client";
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct RemoteInferenceStatus {
     pub running: bool,
-    pub ticket: Option<String>,
 }
 
 /// Outcome of asking the daemon to load a model into the local inference server
@@ -899,9 +898,12 @@ impl DaemonApi {
     }
 
     /// Starts sharing local inference over the P2P network, returning the peer ticket
-    pub async fn share_remote_inference(&self) -> Result<String> {
+    pub async fn share_remote_inference(&self, handle: Option<String>) -> Result<String> {
         let res = self
-            .post_json("/v1/tilekit/net/inference/share", &json!({}))
+            .post_json(
+                "/v1/tilekit/net/inference/share",
+                &json!({"handle": handle}),
+            )
             .send()
             .await
             .context("Could not reach the Tiles daemon")?;
@@ -2146,13 +2148,13 @@ mod tests {
             .await;
 
         let api = api_for(&server);
-        assert_eq!(api.share_remote_inference().await.unwrap(), "ticket-123");
+        assert_eq!(
+            api.share_remote_inference(None).await.unwrap(),
+            "ticket-123"
+        );
         assert_eq!(
             api.fetch_remote_inference_status().await.unwrap(),
-            RemoteInferenceStatus {
-                running: true,
-                ticket: Some("ticket-123".to_owned()),
-            }
+            RemoteInferenceStatus { running: true }
         );
         assert_eq!(
             api.unshare_remote_inference().await.unwrap(),

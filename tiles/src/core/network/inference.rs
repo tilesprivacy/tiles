@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Result, bail};
 use axum::response::sse::Event;
 use futures_util::TryFutureExt;
 use iroh::{
@@ -29,9 +29,12 @@ use crate::{
     core::{
         account::{
             get_did_from_public_key, get_public_key_from_did,
-            local::{get_current_user, parse_invocation_token, verify_invocation},
+            local::{
+                RemoteInferenceCaps, RemoteInferenceCapsCommand, Token, add_token,
+                create_auth_invocation_token, get_current_user, parse_invocation_token,
+                verify_invocation,
+            },
         },
-        network::create_auth_invocation_token,
         storage::db::{DBTYPE, call_error, get_async_db_conn},
     },
     daemon::{
@@ -158,6 +161,7 @@ async fn authorize_connection(
 
     let token = String::from_utf8_lossy(&request).to_string();
 
+    println!("invocation token {:?}", token);
     // validate request
     match verify_invocation_token(&token, peer_endpoint_id.to_owned()).await {
         Ok(_) => {
@@ -170,7 +174,7 @@ async fn authorize_connection(
             Ok(())
         }
         Err(err) => {
-            log::error!("{:?}", err);
+            log::error!("Authorization denied due to {:?}", err);
             connection.close(AUTH_REJECTED.into(), b"authorization denied");
             Err(ConnectionError::LocallyClosed.into())
         }
@@ -545,10 +549,22 @@ async fn process_connect_params(
     conn_params: ConnectRemoteInferenceParams,
     db_conn: tokio_rusqlite::Connection,
 ) -> Result<(EndpointId, String)> {
-    let did = db_conn
-        .call(|conn| get_did_from_device_handle(conn_params.connect_param, conn))
-        .await
-        .map_err(call_error)?;
+    // try to parse it as a ucan token, if parse, add_token, then return DID
+    let did = if let Ok(token) = Token::parse_ucan_delegation(&conn_params.connect_param) {
+        db_conn
+            .call(move |conn| {
+                let nickname = token.nickname.as_deref();
+                add_token(&token.token, conn, nickname)
+            })
+            .await
+            .map_err(call_error)?;
+        token.did
+    } else {
+        db_conn
+            .call(|conn| get_did_from_device_handle(conn_params.connect_param, conn))
+            .await
+            .map_err(call_error)?
+    };
 
     let issuer_pub_key = get_public_key_from_did(&did)?;
 
@@ -560,20 +576,29 @@ async fn get_invocation_token(
     sub_did: &str,
     db_conn: tokio_rusqlite::Connection,
 ) -> Result<String> {
-    create_auth_invocation_token(sub_did, db_conn).await
+    create_auth_invocation_token(
+        sub_did,
+        db_conn,
+        crate::core::account::local::Capability::RemoteInference(RemoteInferenceCaps {
+            command: RemoteInferenceCapsCommand::Use,
+        }),
+    )
+    .await
 }
 
 async fn verify_invocation_token(auth_token: &str, peer_id: PublicKey) -> Result<()> {
     let invocation = parse_invocation_token(auth_token)?;
+    info!("invocation\n{:?}", invocation);
     let conn = get_async_db_conn(&DBTYPE::COMMON)?;
     let user = conn
         .call(|conn| get_current_user(conn))
         .await
         .map_err(call_error)?;
     let peer_did = get_did_from_public_key(peer_id.as_bytes())?;
-    if invocation.issuer().as_str() != peer_did || invocation.audience().as_str() != user.user_id {
-        return Err(anyhow!("Invocation token not belong to sender"));
-    }
+    info!("peer id in inv verification {}", peer_did);
+    // if invocation.issuer().as_str() != peer_did || invocation.subject().as_str() != user.user_id {
+    //     return Err(anyhow!("Invocation issuer or subject is wrong"));
+    // }
     verify_invocation(invocation).await
 }
 

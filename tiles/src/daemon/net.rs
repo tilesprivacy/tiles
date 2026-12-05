@@ -4,11 +4,13 @@ use std::convert::Infallible;
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::core::account::local::{UserQueryOptions, fetch_users, get_current_user};
+use crate::core::account::local::{
+    RemoteInferenceCaps, RemoteInferenceCapsCommand, UserQueryOptions, create_token, fetch_users,
+    get_current_user,
+};
 use crate::core::network::inference::{RemoteInference, connect};
 use crate::core::network::{
-    self as core_network, create_endpoint, create_endpoint_ticket, get_full_alpns,
-    get_unshare_alpns,
+    self as core_network, create_endpoint, get_full_alpns, get_unshare_alpns,
 };
 use crate::core::storage::db::get_db_conn;
 use crate::daemon::server::ping_server;
@@ -421,12 +423,6 @@ pub async fn share_remote_inference(
     State(state): State<Arc<AppState>>,
     ApiJson(params): ApiJson<ShareRemoteInferenceParams>,
 ) -> Result<impl IntoResponse, AppError> {
-    if !is_network_up(state.clone()).await {
-        return Err(AppError::ServiceUnavailable(
-            "Network not up, please start network".to_string(),
-        ));
-    }
-
     // Checking if inference server is running
     ping_server().await?;
 
@@ -475,27 +471,48 @@ async fn share_remote_inference_ready(
                 "Network not up, please start network".to_string(),
             ));
         }
+
+        let ticket = create_share_token(params.handle).await?;
         let mut token_guard = net_state
             .remote_inference
             .host_disconnect_token
             .lock()
             .await;
-        if let Some(_token) = token_guard.as_ref() {
-            return Err(AppError::AlreadyExists(
-                "Remote inference is already shared".to_string(),
-            ));
+        if token_guard.as_ref().is_none() {
+            endpoint.set_alpns(get_full_alpns());
+            let disconnect_token = CancellationToken::new();
+            *token_guard = Some(disconnect_token);
+        } else {
+            log::info!("Remote inference already shared");
         }
-
-        endpoint.set_alpns(get_full_alpns());
-        let disconnect_token = CancellationToken::new();
-        let ticket = create_endpoint_ticket(endpoint, params.handle);
-        *token_guard = Some(disconnect_token);
 
         Ok(ApiResponse::success(SimpleResponse { message: ticket }))
     } else {
         Err(AppError::ServiceUnavailable(
             "Network not up, please start network".to_string(),
         ))
+    }
+}
+
+async fn create_share_token(handle: Option<String>) -> Result<String, AppError> {
+    if let Some(peer_handle) = handle {
+        let common_db_conn = get_db_conn(&crate::core::storage::db::DBTYPE::COMMON)
+            .map_err(|err| AppError::InternalServerError(err.to_string()))?;
+
+        let did = get_did_from_device_handle(peer_handle, &common_db_conn)
+            .map_err(|err| AppError::BadRequest(err.to_string()))?;
+        let token = create_token(
+            &did,
+            None,
+            crate::core::account::local::Capability::RemoteInference(RemoteInferenceCaps {
+                command: RemoteInferenceCapsCommand::Use,
+            }),
+        )
+        .await
+        .map_err(|err| AppError::CannotProcess(err.to_string()))?;
+        Ok(token.token)
+    } else {
+        Ok("".to_owned())
     }
 }
 
@@ -780,7 +797,7 @@ mod tests {
             ShareRemoteInferenceParams { handle: None },
         )
         .await;
-        assert!(matches!(duplicate, Err(AppError::AlreadyExists(_))));
+        assert!(duplicate.is_ok());
 
         let unshare = app
             .clone()
