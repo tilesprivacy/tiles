@@ -139,6 +139,7 @@ async fn activate_locked(device: &Device, ctx: &RouteContext<()>) -> ApiResult {
     let did = device.did();
     let now = license::now()?;
     let benefit_id = license::benefit_id(&ctx.env)?;
+    let plus_products = license::plus_products(&ctx.env)?;
     let polar = Polar::from_env(&ctx.env)?;
     let db = ctx.d1("DB")?;
 
@@ -242,6 +243,7 @@ async fn activate_locked(device: &Device, ctx: &RouteContext<()>) -> ApiResult {
         benefit_granted,
         key_status: license_key.status,
         subscriptions: &state.active_subscriptions,
+        plus_products: &plus_products,
         previous_period: previous,
     });
     match resolution {

@@ -10,16 +10,8 @@ pub enum Entitlement {
 
 pub const PLUS_ENTITLEMENTS: [Entitlement; 1] = [Entitlement::PlusRelay];
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum SubscriptionStatus {
-    Active,
-    Trialing,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct Subscription {
-    pub status: SubscriptionStatus,
     pub current_period_end: Timestamp,
     pub cancel_at_period_end: bool,
     pub product_id: Uuid,
@@ -31,6 +23,8 @@ pub enum LicenseKeyStatus {
     Granted,
     Revoked,
     Disabled,
+    #[serde(other)]
+    Unknown,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -44,6 +38,7 @@ pub struct LicenseState<'a> {
     pub benefit_granted: bool,
     pub key_status: LicenseKeyStatus,
     pub subscriptions: &'a [Subscription],
+    pub plus_products: &'a [Uuid],
     pub previous_period: Option<Period>,
 }
 
@@ -65,6 +60,7 @@ pub fn resolve(state: &LicenseState<'_>) -> Resolution {
     let period = state
         .subscriptions
         .iter()
+        .filter(|subscription| state.plus_products.contains(&subscription.product_id))
         .max_by_key(|subscription| subscription.current_period_end)
         .map(|subscription| Period {
             end: subscription.current_period_end,
@@ -88,18 +84,20 @@ mod tests {
 
     fn subscription(period_end: &str, cancel_at_period_end: bool) -> Subscription {
         Subscription {
-            status: SubscriptionStatus::Active,
             current_period_end: at(period_end),
             cancel_at_period_end,
-            product_id: "00000000-0000-4000-8000-000000000001".parse().unwrap(),
+            product_id: PLUS,
         }
     }
+
+    const PLUS: Uuid = Uuid::from_u128(1);
 
     fn state(subscriptions: &[Subscription]) -> LicenseState<'_> {
         LicenseState {
             benefit_granted: true,
             key_status: LicenseKeyStatus::Granted,
             subscriptions,
+            plus_products: &[PLUS],
             previous_period: None,
         }
     }
@@ -122,7 +120,11 @@ mod tests {
             ..state(&subscriptions)
         };
         assert_eq!(resolve(&no_benefit), Resolution::Revoked);
-        for key_status in [LicenseKeyStatus::Revoked, LicenseKeyStatus::Disabled] {
+        for key_status in [
+            LicenseKeyStatus::Revoked,
+            LicenseKeyStatus::Disabled,
+            LicenseKeyStatus::Unknown,
+        ] {
             let key = LicenseState {
                 key_status,
                 ..state(&subscriptions)
@@ -132,17 +134,19 @@ mod tests {
     }
 
     #[test]
-    fn grants_plus_to_active_and_trialing() {
-        for status in [SubscriptionStatus::Active, SubscriptionStatus::Trialing] {
-            let subscriptions = [Subscription {
-                status,
-                ..subscription("2026-12-29T03:00:00Z", false)
-            }];
-            assert_eq!(
-                resolve(&state(&subscriptions)),
-                licensed(Some(("2026-12-29T03:00:00Z", false)))
-            );
-        }
+    fn ignores_subscriptions_of_other_products() {
+        let subscriptions = [
+            subscription("2026-12-29T03:00:00Z", false),
+            Subscription {
+                product_id: Uuid::from_u128(2),
+                ..subscription("2027-12-03T13:59:42Z", true)
+            },
+        ];
+        assert_eq!(
+            resolve(&state(&subscriptions)),
+            licensed(Some(("2026-12-29T03:00:00Z", false)))
+        );
+        assert_eq!(resolve(&state(&subscriptions[1..])), licensed(None));
     }
 
     #[test]
@@ -196,7 +200,6 @@ mod tests {
     fn deserializes_polar_subscription_json() {
         let json = r#"{"id":"00000000-0000-4000-8000-0000000000aa","status":"active","amount":2000,"currency":"usd","recurring_interval":"month","current_period_start":"2026-11-29T03:00:00.123456Z","current_period_end":"2026-12-29T03:00:00.123456Z","cancel_at_period_end":false,"product_id":"00000000-0000-4000-8000-000000000002","discount_id":null,"metadata":{},"meters":[]}"#;
         let parsed: Subscription = serde_json::from_str(json).unwrap();
-        assert_eq!(parsed.status, SubscriptionStatus::Active);
         assert_eq!(parsed.current_period_end, at("2026-12-29T03:00:00.123456Z"));
         assert!(!parsed.cancel_at_period_end);
         assert_eq!(
@@ -205,7 +208,16 @@ mod tests {
                 .parse::<Uuid>()
                 .unwrap()
         );
-        let past_due = json.replace(r#""status":"active""#, r#""status":"past_due""#);
-        assert!(serde_json::from_str::<Subscription>(&past_due).is_err());
+        let renamed = json.replace(r#""status":"active""#, r#""status":"paused""#);
+        assert_eq!(
+            serde_json::from_str::<Subscription>(&renamed).unwrap(),
+            parsed
+        );
+    }
+
+    #[test]
+    fn unknown_key_status_is_not_granted() {
+        let status: LicenseKeyStatus = serde_json::from_str(r#""suspended""#).unwrap();
+        assert_eq!(status, LicenseKeyStatus::Unknown);
     }
 }

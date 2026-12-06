@@ -5,7 +5,8 @@ use pasetors::Public;
 use pasetors::keys::{AsymmetricPublicKey, AsymmetricSecretKey};
 use pasetors::token::UntrustedToken;
 use pasetors::version4::{PublicToken, V4};
-use serde::{Deserialize, Serialize};
+use serde::de::IgnoredAny;
+use serde::{Deserialize, Deserializer, Serialize};
 use uuid::Uuid;
 
 use crate::entitlement::Entitlement;
@@ -25,8 +26,27 @@ pub struct Claims {
     pub exp: Timestamp,
     pub jti: Uuid,
     pub license_status: LicenseStatus,
+    #[serde(deserialize_with = "known_entitlements")]
     pub entitlements: Vec<Entitlement>,
     pub period_end: Option<Timestamp>,
+}
+
+fn known_entitlements<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<Entitlement>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Item {
+        Known(Entitlement),
+        Unknown(IgnoredAny),
+    }
+    Ok(Vec::<Item>::deserialize(deserializer)?
+        .into_iter()
+        .filter_map(|item| match item {
+            Item::Known(entitlement) => Some(entitlement),
+            Item::Unknown(_) => None,
+        })
+        .collect())
 }
 
 #[derive(Serialize, Deserialize)]
@@ -387,5 +407,15 @@ mod tests {
                 Err(TokenError::Expired)
             ));
         }
+    }
+
+    #[test]
+    fn skips_unknown_entitlements() {
+        let json = SPEC_CLAIMS_JSON.replace(
+            r#"["plus:relay"]"#,
+            r#"["plus:future","plus:relay",{"kind":"x"}]"#,
+        );
+        let claims: Claims = serde_json::from_str(&json).unwrap();
+        assert_eq!(claims, spec_claims());
     }
 }

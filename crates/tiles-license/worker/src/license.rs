@@ -34,6 +34,11 @@ pub(crate) fn benefit_id(env: &Env) -> Result<Uuid> {
     )
 }
 
+pub(crate) fn plus_products(env: &Env) -> Result<Vec<Uuid>> {
+    serde_json::from_str(&env.var("POLAR_PLUS_PRODUCT_IDS")?.to_string())
+        .map_err(|err| Error::RustError(format!("POLAR_PLUS_PRODUCT_IDS: {err}")))
+}
+
 pub(crate) fn key_status(value: &str) -> Result<LicenseKeyStatus> {
     match value {
         "granted" => Ok(LicenseKeyStatus::Granted),
@@ -47,7 +52,7 @@ fn key_status_str(status: LicenseKeyStatus) -> &'static str {
     match status {
         LicenseKeyStatus::Granted => "granted",
         LicenseKeyStatus::Revoked => "revoked",
-        LicenseKeyStatus::Disabled => "disabled",
+        LicenseKeyStatus::Disabled | LicenseKeyStatus::Unknown => "disabled",
     }
 }
 

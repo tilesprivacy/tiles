@@ -1,6 +1,6 @@
 // scrubbed sandbox captures from 2026-12-03, ids replaced consistently so relations still hold
 
-use tiles_license_core::entitlement::{LicenseKeyStatus, SubscriptionStatus};
+use tiles_license_core::entitlement::LicenseKeyStatus;
 use tiles_license_core::polar::{
     Activation, ActivationMeta, CustomerState, LicenseKeySecret, LicenseKeyWithActivations,
 };
@@ -52,8 +52,8 @@ fn parses_customer_state() {
     assert_eq!(state.id, id(CUSTOMER_ID));
     assert_eq!(state.active_subscriptions.len(), 1);
     assert_eq!(
-        state.active_subscriptions[0].status,
-        SubscriptionStatus::Trialing
+        state.active_subscriptions[0].product_id,
+        id("00000000-0000-4000-8000-000000000008")
     );
     assert!(state.benefit_granted(id(BENEFIT_ID)));
     assert!(state.granted_keys(id(BENEFIT_ID)).eq([id(KEY_ID)]));

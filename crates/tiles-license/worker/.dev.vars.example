@@ -13,8 +13,9 @@ RELAY_BEARER_TOKEN=devtoken
 RELAY_ALLOWED_IPS=["127.0.0.1"]
 
 # only activate, refresh, deactivate and the webhook talk to polar
-# org and benefit ids default to the tiles sandbox org in wrangler.jsonc
+# org, benefit and product ids default to the tiles sandbox org in wrangler.jsonc
 # POLAR_ACCESS_TOKEN=
 # POLAR_WEBHOOK_SECRET=
 # POLAR_ORGANIZATION_ID=
 # POLAR_LICENSE_BENEFIT_ID=
+# POLAR_PLUS_PRODUCT_IDS=

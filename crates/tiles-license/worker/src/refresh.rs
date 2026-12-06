@@ -88,6 +88,7 @@ pub(crate) async fn refresh(device: Device, ctx: RouteContext<()>) -> ApiResult 
         ));
     };
     let polar = Polar::from_env(&ctx.env)?;
+    let plus_products = license::plus_products(&ctx.env)?;
     let sync = Sync {
         polar: &polar,
         db: &db,
@@ -182,6 +183,7 @@ pub(crate) async fn refresh(device: Device, ctx: RouteContext<()>) -> ApiResult 
         benefit_granted,
         key_status,
         subscriptions,
+        plus_products: &plus_products,
         previous_period: previous,
     });
     if matches!(resolution, Resolution::Licensed { .. }) {
