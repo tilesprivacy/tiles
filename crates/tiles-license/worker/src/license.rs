@@ -6,7 +6,9 @@ use tiles_license_core::error::ErrorCode;
 use tiles_license_core::polar::{CustomerState, LicenseKey};
 use tiles_license_core::token::{Claims, LicenseStatus, SigningKey, sign_token};
 use uuid::Uuid;
-use worker::{D1Database, D1PreparedStatement, Date, Env, Error, Response, Result, query};
+use worker::{
+    D1Database, D1PreparedStatement, Date, Env, Error, Response, Result, console_warn, query,
+};
 
 use crate::{ApiError, ApiResult};
 
@@ -247,6 +249,38 @@ pub(crate) fn deactivate(
     now: Timestamp,
 ) -> Result<D1PreparedStatement> {
     query!(db, DEACTIVATE, activation_id, now.as_microsecond())
+}
+
+const LOCK: &str = "INSERT INTO activation_locks (device_did, expires_at) VALUES (?1, ?2)
+    ON CONFLICT (device_did) DO UPDATE SET expires_at = excluded.expires_at
+    WHERE activation_locks.expires_at <= ?3";
+const UNLOCK: &str = "DELETE FROM activation_locks WHERE device_did = ?1 AND expires_at = ?2";
+const LOCK_TTL_US: i64 = 30_000_000;
+
+pub(crate) async fn lock(db: &D1Database, did: &str) -> std::result::Result<i64, ApiError> {
+    let now = now()?.as_microsecond();
+    let held_until = now + LOCK_TTL_US;
+    let locked = query!(db, LOCK, did, held_until, now)?.run().await?;
+    match locked.meta()?.and_then(|meta| meta.changes) {
+        Some(1) => Ok(held_until),
+        Some(0) => Err(ApiError::new(
+            ErrorCode::ActivationInProgress,
+            "another activation for this device is in progress",
+        )),
+        changes => {
+            Err(Error::RustError(format!("activation lock changed {changes:?} rows")).into())
+        }
+    }
+}
+
+pub(crate) async fn unlock(db: &D1Database, did: &str, held_until: i64) {
+    let unlocked = match query!(db, UNLOCK, did, held_until) {
+        Ok(statement) => statement.run().await.map(|_| ()),
+        Err(err) => Err(err),
+    };
+    if let Err(err) = unlocked {
+        console_warn!("activation unlock failed for {did}: {err}");
+    }
 }
 
 pub(crate) fn revoked() -> ApiError {

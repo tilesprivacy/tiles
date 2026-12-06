@@ -7,7 +7,7 @@ use worker::{D1Database, D1PreparedStatement, RouteContext, console_warn, query}
 
 use crate::auth::{Device, Limit};
 use crate::license::{self, RECHECK_AFTER};
-use crate::migrate;
+use crate::migrate::Migration;
 use crate::polar::{Polar, PolarError};
 use crate::{ApiError, ApiResult};
 
@@ -38,6 +38,9 @@ struct Row {
 const VERIFIED: &str =
     "UPDATE activations SET last_polar_verified_at = ?2 WHERE polar_activation_id = ?1";
 const TOUCH: &str = "UPDATE activations SET last_refreshed_at = ?2 WHERE polar_activation_id = ?1";
+const CUSTOMER_GONE: &str = "UPDATE customers SET benefit_granted = 0, state_synced_at = ?2,
+        updated_at = ?2
+    WHERE polar_customer_id = ?1";
 
 struct Sync<'a> {
     polar: &'a Polar,
@@ -70,7 +73,17 @@ impl Sync<'_> {
                 console_warn!("refresh using cached state for {}", self.customer_id);
                 Ok(None)
             }
-            Err(PolarError::NotFound) => Err(PolarError::Internal.into()),
+            Err(PolarError::NotFound) => {
+                query!(
+                    self.db,
+                    CUSTOMER_GONE,
+                    self.customer_id.to_string(),
+                    self.now.as_microsecond()
+                )?
+                .run()
+                .await?;
+                Err(license::revoked())
+            }
             Err(err) => Err(err.into()),
         }
     }
@@ -143,31 +156,30 @@ pub(crate) async fn refresh(device: Device, ctx: RouteContext<()>) -> ApiResult 
     if stale || key_status != LicenseKeyStatus::Granted {
         state = sync.state(previous, &mut statements).await?;
     }
-    if key_status != LicenseKeyStatus::Granted {
-        let new_key = state.as_ref().and_then(|(state, _)| {
-            state
-                .granted_keys(sync.benefit_id)
-                .find(|key| key.to_string() != row.key_id)
-        });
-        if let Some(new_key) = new_key {
-            match migrate::migrate(
-                &polar,
-                &db,
-                sync.benefit_id,
-                sync.customer_id,
+    if key_status != LicenseKeyStatus::Granted
+        && let Some((state, _)) = &state
+    {
+        let granted: Vec<Uuid> = state.granted_keys(sync.benefit_id).collect();
+        for &new_key in granted.iter().filter(|key| key.to_string() != row.key_id) {
+            let migration = Migration {
+                polar: &polar,
+                db: &db,
+                benefit_id: sync.benefit_id,
+                customer_id: sync.customer_id,
                 new_key,
-                Some(did),
+                granted: &granted,
                 now,
-            )
-            .await
-            {
+            };
+            match migration.run(Some(did)).await {
                 Ok((key, moved)) => {
                     if let Some(moved) = moved.into_iter().find(|moved| moved.did == did) {
                         activation_id = moved.activation_id.to_string();
                         key_status = key.status;
+                        break;
                     }
                 }
-                Err(_) => console_warn!("lazy migration failed for {did}"),
+                Err(err) if err.code() == ErrorCode::ActivationInProgress => return Err(err),
+                Err(_) => console_warn!("lazy migration of {did} to {new_key} failed"),
             }
         }
     }

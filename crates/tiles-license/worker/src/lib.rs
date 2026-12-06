@@ -55,6 +55,10 @@ impl ApiError {
         }
     }
 
+    pub(crate) fn code(&self) -> ErrorCode {
+        self.code
+    }
+
     pub(crate) fn rate_limited(period: u32) -> Self {
         Self {
             retry_after: Some(period),

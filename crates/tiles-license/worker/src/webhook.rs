@@ -1,13 +1,18 @@
+use jiff::Timestamp;
 use serde::Deserialize;
+use tiles_license_core::entitlement::LicenseKeyStatus;
 use tiles_license_core::polar::CustomerState;
 use tiles_license_core::polar_webhook::{WebhookSecret, verify_polar_webhook};
 use uuid::Uuid;
-use worker::{Context, Env, Error, Request, Response, Result, console_error, console_log, query};
+use worker::{
+    Context, D1Database, Env, Error, Request, Response, Result, console_error, console_log,
+    console_warn, query,
+};
 
 use crate::auth::read_body;
 use crate::license;
-use crate::migrate;
-use crate::polar::Polar;
+use crate::migrate::Migration;
+use crate::polar::{Polar, PolarError};
 use crate::{ApiError, ApiResult};
 
 const MAX_WEBHOOK_BODY: usize = 256 * 1024;
@@ -21,7 +26,10 @@ const RECORD: &str =
 const REBOUGHT: &str = "SELECT
         (SELECT count(*) FROM license_keys WHERE polar_license_key_id = ?2) AS known_key,
         (SELECT count(*) FROM activations
-            WHERE polar_customer_id = ?1 AND active = 1 AND polar_license_key_id != ?2) AS devices";
+            WHERE polar_customer_id = ?1 AND active = 1
+                AND polar_license_key_id NOT IN (SELECT value FROM json_each(?3))) AS devices";
+const CUSTOMER_KEYS: &str =
+    "SELECT polar_license_key_id AS key_id FROM license_keys WHERE polar_customer_id = ?1";
 
 #[derive(Deserialize)]
 struct Known {
@@ -34,6 +42,11 @@ struct Known {
 struct Rebought {
     known_key: i64,
     devices: i64,
+}
+
+#[derive(Deserialize)]
+struct KeyRow {
+    key_id: String,
 }
 
 pub(crate) async fn polar(req: Request, env: Env, ctx: Context) -> Result<Response> {
@@ -100,30 +113,87 @@ async fn handle(mut req: Request, env: Env, ctx: Context) -> ApiResult {
     ])
     .await?;
 
-    for new_key in state.granted_keys(benefit_id) {
-        let rebought: Option<Rebought> =
-            query!(&db, REBOUGHT, state.id.to_string(), new_key.to_string())?
-                .first(None)
-                .await?;
-        if rebought.is_some_and(|r| r.known_key == 0 && r.devices > 0) {
-            ctx.wait_until(run_migration(env, state.id, new_key, benefit_id));
-            break;
-        }
-    }
+    let granted = state.granted_keys(benefit_id).collect();
+    ctx.wait_until(follow_up(env, state.id, granted, benefit_id));
     Ok(Response::empty()?)
 }
 
 // failures here are picked up later by the lazy path on /refresh
-async fn run_migration(env: Env, customer_id: Uuid, new_key: Uuid, benefit_id: Uuid) {
-    let outcome = async {
-        let polar = Polar::from_env(&env)?;
-        let db = env.d1("DB")?;
-        let now = license::now()?;
-        migrate::migrate(&polar, &db, benefit_id, customer_id, new_key, None, now)
-            .await
-            .map(|_| ())
-    };
-    if outcome.await.is_err() {
-        console_error!("background migration of {customer_id} to {new_key} failed");
+async fn follow_up(env: Env, customer_id: Uuid, granted: Vec<Uuid>, benefit_id: Uuid) {
+    if follow_up_inner(&env, customer_id, &granted, benefit_id)
+        .await
+        .is_err()
+    {
+        console_error!("webhook follow-up for {customer_id} failed");
     }
+}
+
+async fn follow_up_inner(
+    env: &Env,
+    customer_id: Uuid,
+    granted: &[Uuid],
+    benefit_id: Uuid,
+) -> std::result::Result<(), ApiError> {
+    let polar = Polar::from_env(env)?;
+    let db = env.d1("DB")?;
+    let now = license::now()?;
+    sync_key_statuses(&polar, &db, customer_id, now).await?;
+
+    let granted_json = serde_json::to_string(granted).map_err(Error::from)?;
+    for &new_key in granted {
+        let rebought: Option<Rebought> = query!(
+            &db,
+            REBOUGHT,
+            customer_id.to_string(),
+            new_key.to_string(),
+            &granted_json
+        )?
+        .first(None)
+        .await?;
+        if rebought.is_some_and(|r| r.known_key == 0 && r.devices > 0) {
+            Migration {
+                polar: &polar,
+                db: &db,
+                benefit_id,
+                customer_id,
+                new_key,
+                granted,
+                now,
+            }
+            .run(None)
+            .await?;
+            break;
+        }
+    }
+    Ok(())
+}
+
+async fn sync_key_statuses(
+    polar: &Polar,
+    db: &D1Database,
+    customer_id: Uuid,
+    now: Timestamp,
+) -> std::result::Result<(), ApiError> {
+    let keys: Vec<KeyRow> = query!(db, CUSTOMER_KEYS, customer_id.to_string())?
+        .all()
+        .await?
+        .results()?;
+    let mut statements = Vec::new();
+    for row in keys {
+        let key_id = license::parse_uuid("key_id", &row.key_id)?;
+        let status = match polar.license_key(key_id).await {
+            Ok(with) => with.license_key.status,
+            Err(PolarError::NotFound) => LicenseKeyStatus::Revoked,
+            Err(PolarError::Upstream) => {
+                console_warn!("key status sync skipped {key_id}, polar is unreachable");
+                continue;
+            }
+            Err(err) => return Err(err.into()),
+        };
+        statements.push(license::set_key_status(db, &row.key_id, status, now)?);
+    }
+    if !statements.is_empty() {
+        db.batch(statements).await?;
+    }
+    Ok(())
 }
