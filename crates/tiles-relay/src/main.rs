@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use clap::Parser;
 use iroh_relay::server::Server;
-use n0_error::{Result, StdResultExt, ensure_any};
+use n0_error::{Result, StdResultExt, bail_any, ensure_any};
 use tracing_subscriber::prelude::*;
 use tracing_subscriber::{EnvFilter, fmt};
 
@@ -74,7 +74,7 @@ async fn main() -> Result<()> {
         .clients()
         .clone();
 
-    let sweeper = tokio::spawn(
+    let mut sweeper = tokio::spawn(
         Sweeper {
             client,
             url: tiles.batch_url.clone(),
@@ -89,15 +89,44 @@ async fn main() -> Result<()> {
         .run(),
     );
 
-    let exited = tokio::select! {
+    let stop = tokio::select! {
         biased;
-        _ = tokio::signal::ctrl_c() => None,
-        exited = relay.join() => Some(exited),
+        signal = stop_signal() => Stop::Signal(signal),
+        exited = relay.join() => Stop::Relay(exited),
+        swept = &mut sweeper => Stop::Sweeper(swept),
     };
     sweeper.abort();
-    match exited {
-        None => relay.shutdown().await?,
-        Some(exited) => exited.std_context("relay supervisor panicked")??,
+    match stop {
+        Stop::Signal(signal) => {
+            relay.shutdown().await?;
+            signal.std_context("signal handler")?;
+        }
+        Stop::Relay(exited) => exited.std_context("relay supervisor panicked")??,
+        Stop::Sweeper(swept) => {
+            relay.shutdown().await?;
+            swept.std_context("sweeper panicked")?;
+            bail_any!("sweeper stopped");
+        }
     }
     Ok(())
+}
+
+enum Stop<R, S> {
+    Signal(std::io::Result<()>),
+    Relay(R),
+    Sweeper(S),
+}
+
+async fn stop_signal() -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut terminate = signal(SignalKind::terminate())?;
+        tokio::select! {
+            signal = tokio::signal::ctrl_c() => signal,
+            _ = terminate.recv() => Ok(()),
+        }
+    }
+    #[cfg(not(unix))]
+    tokio::signal::ctrl_c().await
 }
