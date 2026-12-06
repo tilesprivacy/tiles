@@ -1,6 +1,6 @@
 // adapted from iroh-relay v1.6.0 src/main.rs, copyright n0, MIT OR Apache-2.0
 
-use std::net::{Ipv6Addr, SocketAddr};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -216,7 +216,7 @@ impl Config {
 
     fn metrics_bind_addr(&self) -> SocketAddr {
         self.metrics_bind_addr
-            .unwrap_or_else(|| SocketAddr::new(self.http_bind_addr().ip(), DEFAULT_METRICS_PORT))
+            .unwrap_or((Ipv4Addr::LOCALHOST, DEFAULT_METRICS_PORT).into())
     }
 
     fn relay_urls(&self) -> Option<relay::RelayUrls> {
@@ -437,6 +437,7 @@ mod tests {
         assert_eq!(cfg.tiles.sweep_timeout_secs.get(), 30);
         assert_eq!(cfg.tiles.batch_chunk.get(), 10_000);
         assert!(cfg.access.http.bearer_token.is_none());
+        assert_eq!(cfg.metrics_bind_addr(), "127.0.0.1:9090".parse().unwrap());
         Ok(())
     }
 

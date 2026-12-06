@@ -7,10 +7,13 @@ use http::StatusCode;
 use iroh_base::EndpointId;
 use iroh_relay::server::{Access, AccessControl, ClientRequest, ConnectionId};
 use serde::Deserialize;
+use tokio::sync::Semaphore;
+use tokio::time::Instant;
 use tracing::{debug, warn};
 use url::Url;
 
 pub(crate) const UNAVAILABLE: &str = "relay_unavailable";
+const MAX_INFLIGHT_CHECKS: usize = 64;
 
 #[derive(Deserialize)]
 struct WorkerError {
@@ -27,6 +30,7 @@ pub(crate) struct TilesAccess {
     url: Url,
     token: String,
     timeout: Duration,
+    inflight: Semaphore,
     // live connections per endpoint, the sweep re-checks these keys
     connected: Mutex<HashMap<EndpointId, usize>>,
 }
@@ -47,6 +51,7 @@ impl TilesAccess {
             url,
             token,
             timeout,
+            inflight: Semaphore::new(MAX_INFLIGHT_CHECKS),
             connected: Mutex::default(),
         }
     }
@@ -62,12 +67,18 @@ impl TilesAccess {
     }
 
     async fn check(&self, id: EndpointId) -> Result<(), String> {
+        let deadline = Instant::now() + self.timeout;
+        let Ok(Ok(_permit)) = tokio::time::timeout_at(deadline, self.inflight.acquire()).await
+        else {
+            warn!(endpoint = %id.fmt_short(), "access check queue timed out");
+            return Err(UNAVAILABLE.into());
+        };
         let sent = self
             .client
             .post(self.url.clone())
             .header("x-iroh-endpoint-id", id.to_string())
             .bearer_auth(&self.token)
-            .timeout(self.timeout)
+            .timeout(deadline.saturating_duration_since(Instant::now()))
             .send()
             .await;
         let response = match sent {

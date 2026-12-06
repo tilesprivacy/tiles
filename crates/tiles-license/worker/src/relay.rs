@@ -14,6 +14,7 @@ const RELAY_DID_LIMIT: Limit = Limit::new("RELAY_DID_LIMIT", 60);
 const RELAY_BATCH_LIMIT: Limit = Limit::new("RELAY_BATCH_LIMIT", 60);
 
 const MAX_BATCH_BODY: usize = 1024 * 1024;
+const MAX_BATCH_IDS: usize = 15_000;
 
 const LOOKUP: &str = "SELECT k.status = 'granted' AND c.benefit_granted = 1 AS plus
     FROM activations a
@@ -93,6 +94,12 @@ async fn check_batch(mut req: Request, ctx: RouteContext<()>) -> ApiResult {
     let body = read_body(&mut req, MAX_BATCH_BODY).await?;
     let request: BatchRequest = serde_json::from_slice(&body)
         .map_err(|err| ApiError::new(ErrorCode::InvalidRequest, format!("body: {err}")))?;
+    if request.endpoint_ids.len() > MAX_BATCH_IDS {
+        return Err(ApiError::new(
+            ErrorCode::InvalidRequest,
+            format!("at most {MAX_BATCH_IDS} endpoint_ids per batch"),
+        ));
+    }
 
     let mut endpoints = BTreeMap::new();
     for (i, endpoint) in request.endpoint_ids.into_iter().enumerate() {
