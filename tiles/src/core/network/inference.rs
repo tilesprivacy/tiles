@@ -1,6 +1,6 @@
 //! Module for handling networking for remote inference
 
-use std::time::Duration;
+use std::{future::Future, time::Duration};
 
 use anyhow::{Result, bail};
 use axum::response::sse::Event;
@@ -32,10 +32,10 @@ use crate::{
             local::{
                 RemoteInferenceCaps, RemoteInferenceCapsCommand, Token, add_token,
                 create_auth_invocation_token, get_current_user, parse_invocation_token,
-                verify_invocation,
+                verify_invocation_with_conn,
             },
         },
-        storage::db::{DBTYPE, call_error, get_async_db_conn},
+        storage::db::{DBTYPE, call_error, get_async_db_conn, get_db_conn},
     },
     daemon::{
         atproto::event,
@@ -163,7 +163,7 @@ async fn authorize_connection(
 
     println!("invocation token {:?}", token);
     // validate request
-    match verify_invocation_token(&token, peer_endpoint_id.to_owned()).await {
+    match verify_invocation_token_for_consume(&token, peer_endpoint_id.to_owned()).await {
         Ok(_) => {
             let accepted_byte = [AUTH_ACCEPTED; 1];
             send.write_all(&accepted_byte)
@@ -219,7 +219,12 @@ pub async fn connect(
     disconnect_token: CancellationToken,
     event_sender: Sender<Event>,
 ) -> Result<()> {
-    let common_db = get_async_db_conn(&DBTYPE::COMMON)?;
+    let common_db = report_connect_error(
+        get_async_db_conn(&DBTYPE::COMMON),
+        &event_sender,
+        "Failed to open the common database",
+    )
+    .await?;
     let (endpoint_id, subject_did) = process_connect_params(conn_params, common_db.clone())
         .or_else(|err| async {
             handle_inference_error(
@@ -268,12 +273,20 @@ pub async fn connect(
         }
     };
     info!("Authorizing with the peer");
-    request_auth_to_host(connection.clone(), token_bytes)
-        .or_else(|err| async {
+    match wait_for_authorization(
+        request_auth_to_host(connection.clone(), token_bytes),
+        &disconnect_token,
+        Duration::from_secs(API_TIMEOUT.into()),
+    )
+    .await
+    {
+        Ok(true) => {}
+        Ok(false) => return Ok(()),
+        Err(err) => {
             handle_inference_error(&event_sender, "Authorization failed", &err.to_string()).await;
-            Err(err)
-        })
-        .await?;
+            return Err(err);
+        }
+    }
 
     let addr = format!("127.0.0.1:{}", REMOTE_BOUND_PORT);
 
@@ -544,6 +557,17 @@ async fn handle_inference_error(event_sender: &Sender<Event>, err_reason: &str, 
     let _ = event_sender.send(event("error", data)).await;
 }
 
+async fn report_connect_error<T>(
+    result: Result<T>,
+    event_sender: &Sender<Event>,
+    reason: &str,
+) -> Result<T> {
+    if let Err(err) = &result {
+        handle_inference_error(event_sender, reason, &err.to_string()).await;
+    }
+    result
+}
+
 /// Returns the EndpointId and the corresponding DID of it
 async fn process_connect_params(
     conn_params: ConnectRemoteInferenceParams,
@@ -586,20 +610,26 @@ async fn get_invocation_token(
     .await
 }
 
-async fn verify_invocation_token(auth_token: &str, peer_id: PublicKey) -> Result<()> {
+async fn verify_invocation_token_for_consume(auth_token: &str, peer_id: PublicKey) -> Result<()> {
+    let conn = get_db_conn(&DBTYPE::COMMON)?;
+    verify_invocation_token_for_consume_with_conn(auth_token, peer_id, conn).await
+}
+
+async fn verify_invocation_token_for_consume_with_conn(
+    auth_token: &str,
+    peer_id: PublicKey,
+    conn: tokio_rusqlite::rusqlite::Connection,
+) -> Result<()> {
     let invocation = parse_invocation_token(auth_token)?;
-    info!("invocation\n{:?}", invocation);
-    let conn = get_async_db_conn(&DBTYPE::COMMON)?;
-    let user = conn
-        .call(|conn| get_current_user(conn))
-        .await
-        .map_err(call_error)?;
+    if invocation.command().segments().join("/") != RemoteInferenceCapsCommand::Use.to_string() {
+        bail!("Invocation command requested is not valid")
+    }
+    let user = get_current_user(&conn)?;
     let peer_did = get_did_from_public_key(peer_id.as_bytes())?;
-    info!("peer id in inv verification {}", peer_did);
     if invocation.issuer().as_str() != peer_did || invocation.subject().as_str() != user.user_id {
         bail!("Invocation issuer or subject is wrong");
     }
-    verify_invocation(invocation).await
+    verify_invocation_with_conn(invocation, conn).await
 }
 
 async fn request_auth_to_host(connection: Connection, token_bytes: &[u8]) -> Result<()> {
@@ -616,5 +646,197 @@ async fn request_auth_to_host(connection: Connection, token_bytes: &[u8]) -> Res
             log::error!("{:?}", err);
             bail!("Invalid auth token")
         }
+    }
+}
+
+async fn wait_for_authorization<F>(
+    authorization: F,
+    disconnect_token: &CancellationToken,
+    timeout: Duration,
+) -> Result<bool>
+where
+    F: Future<Output = Result<()>>,
+{
+    tokio::select! {
+        biased;
+        _ = disconnect_token.cancelled() => Ok(false),
+        result = tokio::time::timeout(timeout, authorization) => {
+            result.map_err(|_| anyhow::anyhow!("Authorization timed out"))??;
+            Ok(true)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::account::local::{create_dummy_user, tests::setup_db_conn_v2};
+    use axum::response::{IntoResponse, Sse};
+    use dialog_credentials::Ed25519Signer;
+    use dialog_ucan::{DelegationBuilder, InvocationBuilder, subject::Subject};
+    use dialog_varsig::{Did, eddsa::Ed25519Signature};
+    use http_body_util::BodyExt;
+    use std::convert::Infallible;
+    use std::str::FromStr;
+
+    #[tokio::test]
+    async fn authorization_wait_observes_cancel_and_timeout() {
+        let token = CancellationToken::new();
+        let cancel = token.clone();
+        let (cancelled, ()) = tokio::join!(
+            wait_for_authorization(std::future::pending(), &token, Duration::from_secs(1)),
+            async move {
+                tokio::task::yield_now().await;
+                cancel.cancel();
+            }
+        );
+        let cancelled = cancelled.unwrap();
+        assert!(!cancelled);
+
+        let token = CancellationToken::new();
+        let timed_out =
+            wait_for_authorization(std::future::pending(), &token, Duration::from_millis(10))
+                .await
+                .unwrap_err();
+        assert!(timed_out.to_string().contains("Authorization timed out"));
+
+        let authorized =
+            wait_for_authorization(std::future::ready(Ok(())), &token, Duration::from_secs(1))
+                .await
+                .unwrap();
+        assert!(authorized);
+    }
+
+    #[tokio::test]
+    async fn connect_database_failure_sends_error_event() {
+        let (sender, mut receiver) = tokio::sync::mpsc::channel(1);
+        let result: Result<()> = report_connect_error(
+            Err(anyhow::anyhow!("database unavailable")),
+            &sender,
+            "Failed to open the common database",
+        )
+        .await;
+        assert!(result.is_err());
+
+        let event = receiver.recv().await.expect("missing error event");
+        let response = Sse::new(tokio_stream::once(Ok::<_, Infallible>(event))).into_response();
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let body = std::str::from_utf8(&body).unwrap();
+        assert!(body.contains("event: error"), "unexpected event: {body}");
+        assert!(body.contains("Failed to open the common database"));
+        assert!(body.contains("database unavailable"));
+    }
+
+    async fn invocation_fixture(
+        delegation_command: Vec<String>,
+        command: Vec<String>,
+        wrong_subject: bool,
+        store_proof: bool,
+    ) -> Result<(String, PublicKey, tokio_rusqlite::rusqlite::Connection)> {
+        let host_signer = Ed25519Signer::import(&[80; 32]).await?;
+        let client_signer = Ed25519Signer::import(&[100; 32]).await?;
+        let host_did = Did::from_str(&host_signer.ed25519_did().to_string())?;
+        let client_did = Did::from_str(&client_signer.ed25519_did().to_string())?;
+
+        let db = setup_db_conn_v2();
+        create_dummy_user(&db.common, Some(host_did.to_string()));
+
+        let delegation = DelegationBuilder::<Ed25519Signature>::new()
+            .issuer(host_signer)
+            .audience(&client_did)
+            .subject(Subject::Specific(host_did.clone()))
+            .command(delegation_command)
+            .try_build()
+            .await?;
+        if store_proof {
+            let encoded = data_encoding::BASE64.encode(delegation.encoded());
+            add_token(&encoded, &db.common, None)?;
+        }
+
+        let subject = if wrong_subject {
+            &client_did
+        } else {
+            &host_did
+        };
+        let invocation = InvocationBuilder::<Ed25519Signature>::new()
+            .issuer(client_signer)
+            .audience(&host_did)
+            .subject(subject)
+            .command(command)
+            .proofs(vec![delegation.to_cid()])
+            .try_build()
+            .await?;
+        let encoded = data_encoding::BASE64.encode(&serde_ipld_dagcbor::to_vec(&invocation)?);
+        let peer_id = PublicKey::from_bytes(&get_public_key_from_did(client_did.as_str())?)?;
+        Ok((encoded, peer_id, db.common))
+    }
+
+    #[tokio::test]
+    async fn verify_consume_invocation() -> Result<()> {
+        let use_command = || vec!["remote_inference".to_owned(), "use".to_owned()];
+        let inference_delegation = || vec!["remote_inference".to_owned()];
+        let sync_pull = || vec!["sync".to_owned(), "pull".to_owned()];
+
+        let (token, peer, db) =
+            invocation_fixture(inference_delegation(), use_command(), false, true).await?;
+        verify_invocation_token_for_consume_with_conn(&token, peer, db).await?;
+
+        let (token, peer, db) =
+            invocation_fixture(inference_delegation(), vec!["sync".to_owned()], false, true)
+                .await?;
+        assert!(
+            verify_invocation_token_for_consume_with_conn(&token, peer, db)
+                .await
+                .is_err()
+        );
+
+        // A sync-only grant cannot be used for inference, even if the invocation
+        // requests the inference command expected by the network protocol.
+        let (token, peer, db) = invocation_fixture(sync_pull(), use_command(), false, true).await?;
+        let err = verify_invocation_token_for_consume_with_conn(&token, peer, db)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("CommandEscalation"), "{err}");
+
+        let (token, peer, db) = invocation_fixture(sync_pull(), sync_pull(), false, true).await?;
+        let err = verify_invocation_token_for_consume_with_conn(&token, peer, db)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("Invocation command requested is not valid")
+        );
+
+        let (token, _, db) =
+            invocation_fixture(inference_delegation(), use_command(), false, true).await?;
+        let host_peer = PublicKey::from_bytes(&get_public_key_from_did(
+            &Ed25519Signer::import(&[80; 32])
+                .await?
+                .ed25519_did()
+                .to_string(),
+        )?)?;
+        assert!(
+            verify_invocation_token_for_consume_with_conn(&token, host_peer, db)
+                .await
+                .is_err()
+        );
+
+        let (token, peer, db) =
+            invocation_fixture(inference_delegation(), use_command(), true, true).await?;
+        assert!(
+            verify_invocation_token_for_consume_with_conn(&token, peer, db)
+                .await
+                .is_err()
+        );
+
+        let (token, peer, db) =
+            invocation_fixture(inference_delegation(), use_command(), false, false).await?;
+        assert!(
+            verify_invocation_token_for_consume_with_conn(&token, peer, db)
+                .await
+                .is_err()
+        );
+
+        Ok(())
     }
 }

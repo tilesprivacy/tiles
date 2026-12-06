@@ -996,6 +996,13 @@ async fn generate_invocation_token(
 pub async fn verify_invocation(invocation: Invocation<Ed25519Signature>) -> Result<()> {
     let db_conn: Connection = get_db_conn(&DBTYPE::COMMON)?;
 
+    verify_invocation_with_conn(invocation, db_conn).await
+}
+
+pub(crate) async fn verify_invocation_with_conn(
+    invocation: Invocation<Ed25519Signature>,
+    db_conn: Connection,
+) -> Result<()> {
     process_invocation_verification(invocation, db_conn).await
 }
 
@@ -1276,6 +1283,10 @@ pub async fn create_auth_invocation_token(
     capability: Capability,
 ) -> Result<String> {
     let sub_did = subject_did.to_owned();
+    let user_did = common_conn
+        .call(|conn| get_current_user(conn))
+        .await
+        .map_err(call_error)?;
     let delegated_tokens = common_conn
         .call(move |conn| fetch_delegated_tokens(&sub_did, conn, None))
         .await
@@ -1296,7 +1307,11 @@ pub async fn create_auth_invocation_token(
                     )
                     .map_err(|err| anyhow!("decode err {:?}", err))
                     .map(|delegation| {
-                        is_valid_delegation_for_invocation_command(&delegation, &capability)
+                        is_valid_delegation_for_invocation_command(
+                            &delegation,
+                            &capability,
+                            &user_did.user_id,
+                        )
                     })
                 });
             res.unwrap_or_default()
@@ -1318,13 +1333,14 @@ pub async fn create_auth_invocation_token(
 fn is_valid_delegation_for_invocation_command(
     delegation: &Delegation<Ed25519Signature>,
     invocation_capability: &Capability,
+    user_did: &str,
 ) -> bool {
     let del_cmds = delegation.command().segments();
 
     let inv_cmds = invocation_capability.commands();
 
     let is_time_valid = TimeRange::from(delegation).check(&Timestamp::now()).is_ok();
-    inv_cmds.starts_with(del_cmds) && is_time_valid
+    delegation.audience().as_str() == user_did && inv_cmds.starts_with(del_cmds) && is_time_valid
 }
 
 #[cfg(test)]
@@ -2391,7 +2407,8 @@ pub mod tests {
             &Capability::Sync(SyncCaps {
                 session_ids: None,
                 command: SyncCapsCommand::All
-            })
+            }),
+            &audience_signer.ed25519_did().to_string()
         ));
 
         assert!(is_valid_delegation_for_invocation_command(
@@ -2399,12 +2416,14 @@ pub mod tests {
             &Capability::Sync(SyncCaps {
                 session_ids: None,
                 command: SyncCapsCommand::Pull
-            })
+            }),
+            &audience_signer.ed25519_did().to_string()
         ));
 
         assert!(!is_valid_delegation_for_invocation_command(
             &delegation,
-            &Capability::All
+            &Capability::All,
+            &audience_signer.ed25519_did().to_string()
         ))
     }
 }

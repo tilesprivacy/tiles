@@ -1,0 +1,20 @@
+info:
+  name: disconnect-remote-inference
+  type: http
+  seq: 7
+
+http:
+  method: POST
+  url: "{{tilekit_base_url}}/net/inference/disconnect"
+  auth: inherit
+
+settings:
+  encodeUrl: true
+  timeout: 0
+  followRedirects: true
+  maxRedirects: 5
+  forwardAuthorizationHeader: false
+
+docs:
+  content: Disconnect the current remote inference client session.
+  type: text/markdown
