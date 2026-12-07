@@ -1,13 +1,16 @@
 //! Local Account
 // Stuff related to account and identity system
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow, bail};
 
 use cid::Cid;
 use dialog_credentials::{DidKeyResolver, Ed25519Signer, KeyExport};
 use dialog_ucan::{
     Delegation, DelegationBuilder, Environment, Invocation, InvocationBuilder,
-    UnverifiedRevocations, VerificationContext, delegation::policy::predicate::Predicate,
-    future::Sendable, subject::Subject, time::timestamp::Timestamp,
+    UnverifiedRevocations, VerificationContext,
+    delegation::policy::predicate::Predicate,
+    future::Sendable,
+    subject::Subject,
+    time::{TimeRange, timestamp::Timestamp},
 };
 
 use dialog_varsig::{Did, Principal, Signature, eddsa::Ed25519Signature};
@@ -32,7 +35,7 @@ use uuid::Uuid;
 use crate::{
     core::{
         account::{create_identity, get_secret_key, get_signing_key},
-        storage::db::{DBTYPE, Dbconn, get_db_conn},
+        storage::db::{DBTYPE, Dbconn, call_error, get_db_conn},
     },
     daemon::authz::UpdatePeerParams,
     utils::{
@@ -177,11 +180,38 @@ pub enum Capability {
     RemoteInference(RemoteInferenceCaps),
 }
 
+impl Capability {
+    pub fn commands(&self) -> Vec<String> {
+        match self {
+            Capability::All => vec![],
+            Capability::Sync(sync_cap) => sync_cap.commands(),
+            Capability::RemoteInference(remote_caps) => remote_caps.commands(),
+        }
+    }
+}
+
+trait CapabilityType {
+    fn get_command(&self) -> String;
+    fn commands(&self) -> Vec<String> {
+        self.get_command()
+            .to_string()
+            .split_terminator("/")
+            .map(str::to_owned)
+            .collect()
+    }
+}
+
 #[derive(Serialize, Deserialize, Debug)]
 pub struct SyncCaps {
     #[serde(rename = "sessionIds")]
     session_ids: Option<Vec<String>>,
     command: SyncCapsCommand,
+}
+
+impl CapabilityType for SyncCaps {
+    fn get_command(&self) -> String {
+        self.command.to_string()
+    }
 }
 
 #[derive(Serialize, Deserialize, Debug)]
@@ -206,6 +236,12 @@ impl Display for SyncCapsCommand {
 #[derive(Serialize, Deserialize, Debug)]
 pub struct RemoteInferenceCaps {
     pub command: RemoteInferenceCapsCommand,
+}
+
+impl CapabilityType for RemoteInferenceCaps {
+    fn get_command(&self) -> String {
+        self.command.to_string()
+    }
 }
 
 impl Display for RemoteInferenceCapsCommand {
@@ -568,7 +604,7 @@ pub async fn create_token(
         .map_err(|_| anyhow!("Failed to convert the key to Ed25519"))?;
     info!("issuer did {}", issuer.ed25519_did());
     // TODO: Getting a db conn again here, cuz the await above could move a
-    // db reference to another thread. Used tokio-tokio_rusqlite::rusqlite
+    // db reference to another thread. Use tokio-tokio_rusqlite::rusqlite
     let db_conn = get_db_conn(&crate::core::storage::db::DBTYPE::COMMON)?;
 
     let token = generate_delegation_token(issuer, aud_did, nickname, capability, db_conn).await?;
@@ -897,14 +933,18 @@ fn save_token<S: Signature>(
 /// Create an invocation token with the delegation tokens
 pub async fn create_invocation_token(
     tokens_delegated: Vec<&str>,
-    conn: Connection,
+    conn: tokio_rusqlite::Connection,
+    capability: Capability,
 ) -> Result<String> {
-    let user = get_current_user(&conn)?;
+    let user = conn
+        .call(|conn| get_current_user(conn))
+        .await
+        .map_err(call_error)?;
     let app_name = get_app_name();
     let signing_key = get_signing_key(&app_name, &user.user_id)?;
     let keyexport = KeyExport::from(&signing_key.to_bytes());
     let issuer: Ed25519Signer = Ed25519Signer::import(keyexport).await?;
-    generate_invocation_token(issuer, tokens_delegated).await
+    generate_invocation_token(issuer, tokens_delegated, capability).await
 }
 
 // TODO: Later add more validations as in  expiry, signature or are theses
@@ -923,11 +963,13 @@ pub fn is_valid_delegation(token: &str) -> Result<()> {
 async fn generate_invocation_token(
     issuer: Ed25519Signer,
     tokens_delegated: Vec<&str>,
+    capability: Capability,
 ) -> Result<String> {
     if tokens_delegated.is_empty() {
         return Err(anyhow!("Atleast one delegated token was expected"));
     };
 
+    let (commands, _predicates, _token_type) = generate_commands_and_predicates(capability);
     let mut delegations: Vec<Delegation<Ed25519Signature>> = vec![];
     for token in tokens_delegated {
         let token_delegated_in_bytes = data_encoding::BASE64.decode(token.as_bytes())?;
@@ -938,7 +980,7 @@ async fn generate_invocation_token(
         .issuer(issuer)
         .audience(delegations[0].issuer())
         .subject(delegations[0].issuer())
-        .command(vec![])
+        .command(commands)
         .proofs(delegations.iter().map(|d| d.to_cid()).collect())
         .try_build()
         .await?;
@@ -954,6 +996,13 @@ async fn generate_invocation_token(
 pub async fn verify_invocation(invocation: Invocation<Ed25519Signature>) -> Result<()> {
     let db_conn: Connection = get_db_conn(&DBTYPE::COMMON)?;
 
+    verify_invocation_with_conn(invocation, db_conn).await
+}
+
+pub(crate) async fn verify_invocation_with_conn(
+    invocation: Invocation<Ed25519Signature>,
+    db_conn: Connection,
+) -> Result<()> {
     process_invocation_verification(invocation, db_conn).await
 }
 
@@ -1001,7 +1050,7 @@ async fn process_invocation_verification(
         Ok(_res) => Ok(()),
         Err(err) => {
             warn!("Invocation verification failed due to {:?}", err);
-            Err(anyhow!("Invocation verification failed"))
+            Err(anyhow!("Invocation verification failed due to {:?}", err))
         }
     }
 }
@@ -1227,12 +1276,80 @@ pub fn fetch_users(conn: &Connection, filter: UserQueryOptions) -> Result<Vec<Us
     }
     Ok(users)
 }
+
+pub async fn create_auth_invocation_token(
+    subject_did: &str,
+    common_conn: tokio_rusqlite::Connection,
+    capability: Capability,
+) -> Result<String> {
+    let sub_did = subject_did.to_owned();
+    let user_did = common_conn
+        .call(|conn| get_current_user(conn))
+        .await
+        .map_err(call_error)?;
+    let delegated_tokens = common_conn
+        .call(move |conn| fetch_delegated_tokens(&sub_did, conn, None))
+        .await
+        .map_err(call_error)?;
+
+    // we need to find the delegated token, that can cover the capability
+    // we needed for the invocation and not expired
+
+    let valid_delegated_tokens = delegated_tokens
+        .iter()
+        .filter(|token| {
+            let res = data_encoding::BASE64
+                .decode(token.token.as_bytes())
+                .map_err(|err| anyhow!("decode err {:?}", err))
+                .and_then(|delegation_token_bytes| {
+                    serde_ipld_dagcbor::from_slice::<Delegation<Ed25519Signature>>(
+                        &delegation_token_bytes,
+                    )
+                    .map_err(|err| anyhow!("decode err {:?}", err))
+                    .map(|delegation| {
+                        is_valid_delegation_for_invocation_command(
+                            &delegation,
+                            &capability,
+                            &user_did.user_id,
+                        )
+                    })
+                });
+            res.unwrap_or_default()
+        })
+        .collect::<Vec<&Token>>();
+
+    if valid_delegated_tokens.is_empty() {
+        bail!("No delegations available for this invocation");
+    } else {
+        create_invocation_token(
+            vec![valid_delegated_tokens[0].token.as_str()],
+            common_conn,
+            capability,
+        )
+        .await
+    }
+}
+
+fn is_valid_delegation_for_invocation_command(
+    delegation: &Delegation<Ed25519Signature>,
+    invocation_capability: &Capability,
+    user_did: &str,
+) -> bool {
+    let del_cmds = delegation.command().segments();
+
+    let inv_cmds = invocation_capability.commands();
+
+    let is_time_valid = TimeRange::from(delegation).check(&Timestamp::now()).is_ok();
+    delegation.audience().as_str() == user_did && inv_cmds.starts_with(del_cmds) && is_time_valid
+}
+
 #[cfg(test)]
 pub mod tests {
     use super::*;
     use crate::core::account::local::{
         RootUser, create_root_account, get_current_user, get_root_user_details, set_nickname,
     };
+    use crate::core::storage::db::DbconnAsync;
     use anyhow::Result;
     use serde_json::json;
     use tokio_rusqlite::rusqlite::Connection;
@@ -2120,10 +2237,13 @@ pub mod tests {
         let _delegation: Delegation<Ed25519Signature> =
             serde_ipld_dagcbor::from_slice(&token_delegated_in_bytes).unwrap();
 
-        let invocation_token =
-            generate_invocation_token(audience_signer, vec![&token_delegated.token])
-                .await
-                .unwrap();
+        let invocation_token = generate_invocation_token(
+            audience_signer,
+            vec![&token_delegated.token],
+            Capability::All,
+        )
+        .await
+        .unwrap();
 
         let invocation_token_bytes = data_encoding::BASE64
             .decode(invocation_token.as_bytes())
@@ -2160,6 +2280,12 @@ pub mod tests {
         }
     }
 
+    pub fn setup_db_conn_v2_async() -> DbconnAsync {
+        DbconnAsync {
+            chat: tokio_rusqlite::Connection::from(crate::core::chats::tests::setup_db_schema()),
+            common: tokio_rusqlite::Connection::from(setup_db_schema()),
+        }
+    }
     //TODO: Rework this test, once we add tokio-rusqlite
     #[tokio::test]
     async fn test_revoke_tokens() {
@@ -2189,5 +2315,115 @@ pub mod tests {
         //     fetch_linked_tokens(&db_conn.common, "did:plc:mbk6wgmxiatotzy5b3q57naw").unwrap();
 
         // assert_eq!(linked_tokens.len(), 1)
+    }
+
+    #[tokio::test]
+    async fn test_invocation_verification_w_escalated_command() {
+        let db_conn = setup_db_conn_v2();
+        let issued_signer = Ed25519Signer::import(&[80; 32]).await.unwrap();
+        let audience_signer = Ed25519Signer::import(&[100; 32]).await.unwrap();
+
+        let _user = create_dummy_user(&db_conn.common, None);
+        let token_delegated = generate_delegation_token(
+            issued_signer,
+            &audience_signer.ed25519_did().to_string(),
+            None,
+            Capability::Sync(SyncCaps {
+                session_ids: None,
+                command: SyncCapsCommand::All,
+            }),
+            db_conn.common,
+        )
+        .await
+        .unwrap();
+
+        println!("del\n{}", token_delegated.token.clone());
+        let token_delegated_in_bytes = data_encoding::BASE64
+            .decode(token_delegated.token.clone().as_bytes())
+            .unwrap();
+        let _delegation: Delegation<Ed25519Signature> =
+            serde_ipld_dagcbor::from_slice(&token_delegated_in_bytes).unwrap();
+
+        let invocation_token = generate_invocation_token(
+            audience_signer,
+            vec![&token_delegated.token],
+            Capability::All,
+        )
+        .await
+        .unwrap();
+
+        println!("{:?}", invocation_token);
+        let invocation_token_bytes = data_encoding::BASE64
+            .decode(invocation_token.as_bytes())
+            .unwrap();
+        let _inv: Invocation<Ed25519Signature> =
+            serde_ipld_dagcbor::from_slice(&invocation_token_bytes).unwrap();
+
+        let db_conn = setup_db_conn_v2();
+        let token_delegated_in_bytes = data_encoding::BASE64
+            .decode(token_delegated.token.clone().as_bytes())
+            .unwrap();
+        let delegation: Delegation<Ed25519Signature> =
+            serde_ipld_dagcbor::from_slice(&token_delegated_in_bytes).unwrap();
+        let _user = create_dummy_user(&db_conn.common, None);
+        let _ = save_token(&db_conn.common, delegation, None, TokenType::Linked);
+        let inv = parse_invocation_token(&invocation_token).unwrap();
+
+        assert!(
+            process_invocation_verification(inv, db_conn.common)
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn test_valid_delegation_for_inv() {
+        let db_conn = setup_db_conn_v2();
+        let issued_signer = Ed25519Signer::import(&[80; 32]).await.unwrap();
+        let audience_signer = Ed25519Signer::import(&[100; 32]).await.unwrap();
+
+        let _user = create_dummy_user(&db_conn.common, None);
+        let token_delegated = generate_delegation_token(
+            issued_signer,
+            &audience_signer.ed25519_did().to_string(),
+            None,
+            Capability::Sync(SyncCaps {
+                session_ids: None,
+                command: SyncCapsCommand::Pull,
+            }),
+            db_conn.common,
+        )
+        .await
+        .unwrap();
+
+        let token_delegated_in_bytes = data_encoding::BASE64
+            .decode(token_delegated.token.clone().as_bytes())
+            .unwrap();
+        let delegation: Delegation<Ed25519Signature> =
+            serde_ipld_dagcbor::from_slice(&token_delegated_in_bytes).unwrap();
+
+        assert!(!is_valid_delegation_for_invocation_command(
+            &delegation,
+            &Capability::Sync(SyncCaps {
+                session_ids: None,
+                command: SyncCapsCommand::All
+            }),
+            &audience_signer.ed25519_did().to_string()
+        ));
+
+        assert!(is_valid_delegation_for_invocation_command(
+            &delegation,
+            &Capability::Sync(SyncCaps {
+                session_ids: None,
+                command: SyncCapsCommand::Pull
+            }),
+            &audience_signer.ed25519_did().to_string()
+        ));
+
+        assert!(!is_valid_delegation_for_invocation_command(
+            &delegation,
+            &Capability::All,
+            &audience_signer.ed25519_did().to_string()
+        ))
     }
 }

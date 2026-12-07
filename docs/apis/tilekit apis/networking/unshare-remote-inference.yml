@@ -1,0 +1,20 @@
+info:
+  name: unshare-remote-inference
+  type: http
+  seq: 9
+
+http:
+  method: POST
+  url: "{{tilekit_base_url}}/net/inference/unshare"
+  auth: inherit
+
+settings:
+  encodeUrl: true
+  timeout: 0
+  followRedirects: true
+  maxRedirects: 5
+  forwardAuthorizationHeader: false
+
+docs:
+  content: Stop sharing the local inference server.
+  type: text/markdown

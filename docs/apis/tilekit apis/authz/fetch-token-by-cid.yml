@@ -10,7 +10,7 @@ http:
     type: json
     data: |-
       {      
-        "cid": "mAXESIJ9TXRmCvIFqH+12lszWKSEufz454rz2Fs7FPYSCTpzy"
+        "cid": "mAXESIH7j0s9+FqB/xenR8qVPt6SY4awsL7B5fusXz6qjbaON"
       }
   auth: inherit
 
