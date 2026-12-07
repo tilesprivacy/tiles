@@ -167,17 +167,13 @@ pub fn init_db() -> Result<Dbconn> {
 pub fn get_db_conn(db_type: &DBTYPE) -> Result<Connection> {
     let data_dir = DefaultProvider.get_user_data_dir()?;
     let db_path = get_db_path(&data_dir, db_type);
-    let open_db = || {
-        Connection::open(db_path)
-            .map_err(|e| anyhow!("Failed to create db connection due to {:?}", e))
-    };
+    let conn = Connection::open(db_path)
+        .map_err(|e| anyhow!("Failed to create db connection due to {:?}", e))?;
 
-    let (conn, passkey) = if cfg!(debug_assertions) {
-        let passkey = fetch_dev_passkey(&data_dir)?;
-        (open_db()?, passkey)
+    let passkey = if cfg!(debug_assertions) {
+        fetch_dev_passkey(&data_dir)?
     } else {
-        let conn = open_db()?;
-        (conn, fetch_passkey()?)
+        fetch_passkey()?
     };
     let cipher_format = format!("x'{}'", passkey);
     conn.pragma_update(None, "KEY", cipher_format)?;
