@@ -4,10 +4,11 @@ use std::convert::Infallible;
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::core::account::local::{
-    RemoteInferenceCaps, RemoteInferenceCapsCommand, UserQueryOptions, create_token, fetch_users,
-    get_current_user,
+use crate::core::account::authz::{
+    capability::{RemoteInferenceCaps, RemoteInferenceCapsCommand},
+    token::create_token,
 };
+use crate::core::account::local::{UserQueryOptions, fetch_users, get_current_user};
 use crate::core::network::inference::{RemoteInference, connect};
 use crate::core::network::{
     self as core_network, create_endpoint, get_full_alpns, get_unshare_alpns,
@@ -505,9 +506,11 @@ async fn create_share_token(handle: Option<String>) -> Result<String, AppError> 
         let token = create_token(
             &did,
             None,
-            crate::core::account::local::Capability::RemoteInference(RemoteInferenceCaps {
-                command: RemoteInferenceCapsCommand::Use,
-            }),
+            crate::core::account::authz::capability::Capability::RemoteInference(
+                RemoteInferenceCaps {
+                    command: RemoteInferenceCapsCommand::Use,
+                },
+            ),
         )
         .await
         .map_err(|err| AppError::CannotProcess(err.to_string()))?;
