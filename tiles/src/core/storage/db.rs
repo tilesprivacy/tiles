@@ -30,6 +30,10 @@ pub struct Dbconn {
     pub common: Connection,
 }
 
+pub struct DbconnAsync {
+    pub chat: tokio_rusqlite::Connection,
+    pub common: tokio_rusqlite::Connection,
+}
 // DEFINE MIGRATIONS
 
 const COMMON_MIGRATION_ARRAY: &[M] = &[

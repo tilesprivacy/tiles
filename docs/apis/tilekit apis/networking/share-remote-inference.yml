@@ -1,0 +1,29 @@
+info:
+  name: share-remote-inference
+  type: http
+  seq: 8
+
+http:
+  method: POST
+  url: "{{tilekit_base_url}}/net/inference/share"
+  body:
+    type: json
+    data: |-
+      {
+        "handle": "did:key:peer"
+      }
+  auth: inherit
+
+settings:
+  encodeUrl: true
+  timeout: 0
+  followRedirects: true
+  maxRedirects: 5
+  forwardAuthorizationHeader: false
+
+docs:
+  content: |-
+    Share the local inference server with a peer. The network and inference server must be running. `handle` accepts a peer DID or linked nickname. The response's `message` contains the UCAN delegation token for that peer.
+
+    The optional `expire_time_from_now` field is currently ignored by the handler.
+  type: text/markdown
