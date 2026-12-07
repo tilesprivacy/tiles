@@ -166,18 +166,18 @@ pub fn init_db() -> Result<Dbconn> {
 
 pub fn get_db_conn(db_type: &DBTYPE) -> Result<Connection> {
     let data_dir = DefaultProvider.get_user_data_dir()?;
-    let dev_passkey = if cfg!(debug_assertions) {
-        Some(fetch_dev_passkey(&data_dir)?)
-    } else {
-        None
-    };
     let db_path = get_db_path(&data_dir, db_type);
-    let conn = Connection::open(db_path)
-        .map_err(|e| anyhow!("Failed to create db connection due to {:?}", e))?;
+    let open_db = || {
+        Connection::open(db_path)
+            .map_err(|e| anyhow!("Failed to create db connection due to {:?}", e))
+    };
 
-    let passkey = match dev_passkey {
-        Some(key) => key,
-        None => fetch_passkey()?,
+    let (conn, passkey) = if cfg!(debug_assertions) {
+        let passkey = fetch_dev_passkey(&data_dir)?;
+        (open_db()?, passkey)
+    } else {
+        let conn = open_db()?;
+        (conn, fetch_passkey()?)
     };
     let cipher_format = format!("x'{}'", passkey);
     conn.pragma_update(None, "KEY", cipher_format)?;
@@ -242,16 +242,18 @@ fn validate_dev_key(key: String, source: &str) -> Result<String> {
 
 fn read_dev_key(path: &Path) -> Result<Option<String>> {
     match fs::read_to_string(path) {
-        Ok(key) => {
-            validate_dev_key(key.trim_end_matches(['\r', '\n']).to_owned(), ".dev_db_key").map(Some)
-        }
+        Ok(key) => validate_dev_key(
+            key.trim_end_matches(['\r', '\n']).to_owned(),
+            ".dev_db_passkey",
+        )
+        .map(Some),
         Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
-        Err(err) => Err(err).context("Failed to read .dev_db_key"),
+        Err(err) => Err(err).context("Failed to read .dev_db_passkey"),
     }
 }
 
 fn load_or_create_dev_key(data_dir: &Path) -> Result<String> {
-    let path = data_dir.join(".dev_db_key");
+    let path = data_dir.join(".dev_db_passkey");
     if let Some(key) = read_dev_key(&path)? {
         return Ok(key);
     }
@@ -283,7 +285,7 @@ fn load_or_create_dev_key(data_dir: &Path) -> Result<String> {
         Err(err) if err.error.kind() == ErrorKind::AlreadyExists => {
             read_dev_key(&path)?.context("The dev database key disappeared during startup")
         }
-        Err(err) => Err(err.error).context("Failed to save .dev_db_key"),
+        Err(err) => Err(err.error).context("Failed to save .dev_db_passkey"),
     }
 }
 
@@ -309,7 +311,7 @@ mod tests {
             (first.join().unwrap(), second)
         });
         assert_eq!(first?, second?);
-        let mode = fs::metadata(dir.path().join(".dev_db_key"))?
+        let mode = fs::metadata(dir.path().join(".dev_db_passkey"))?
             .permissions()
             .mode();
         assert_eq!(mode & 0o777, 0o600);
@@ -324,7 +326,7 @@ mod tests {
 
         let err = load_or_create_dev_key(dir.path()).unwrap_err();
         assert!(err.to_string().contains("original key"));
-        assert!(!dir.path().join(".dev_db_key").exists());
+        assert!(!dir.path().join(".dev_db_passkey").exists());
         assert_eq!(fs::read(db)?, b"existing data");
         Ok(())
     }

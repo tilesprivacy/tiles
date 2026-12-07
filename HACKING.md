@@ -87,7 +87,7 @@ For development,  Tiles expect a `pi` folder under `.tiles_dev/tiles/` (This fol
 
 On first run, Tiles saves the development database key alongside the databases
 with owner-only permissions. The default location is
-`.tiles_dev/tiles/data/.dev_db_key`, inside the Git-ignored `.tiles_dev/`
+`.tiles_dev/tiles/data/.dev_db_passkey`, inside the Git-ignored `.tiles_dev/`
 directory. Keep the key file with your databases so later runs can open them.
 
 To override the saved key, set `TILES_DEV_DB_PASSWORD` to a 64-character
