@@ -4,18 +4,14 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-clap = { version = "4.6.6", features = ["derive"] }
-http = "1.5.0"
 iroh-base = "1.6.0"
 iroh-relay = { version = "1.6.0", features = ["server"] }
 n0-error = "1.0"
 reqwest = { version = "0.13.5", default-features = false, features = ["rustls-no-provider"] }
 rustls = { version = "0.23.46", default-features = false, features = ["ring"] }
-rustls-pki-types = "1.15"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
-tokio = { version = "1.53", features = ["fs", "macros", "rt-multi-thread", "signal", "sync", "time"] }
-toml = "1.1"
+tokio = { version = "1.53", features = ["macros", "rt-multi-thread", "time"] }
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 url = { version = "2.5.9", features = ["serde"] }

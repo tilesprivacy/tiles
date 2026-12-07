@@ -6461,18 +6461,14 @@ dependencies = [
 name = "tiles-relay"
 version = "0.1.0"
 dependencies = [
- "clap",
- "http",
  "iroh-base",
  "iroh-relay",
  "n0-error",
  "reqwest 0.13.5",
  "rustls",
- "rustls-pki-types",
  "serde",
  "serde_json",
  "tokio",
- "toml",
  "tracing",
  "tracing-subscriber",
  "url",
