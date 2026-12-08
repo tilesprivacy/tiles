@@ -5,6 +5,7 @@ use std::{path::Path, sync::Arc};
 use anyhow::Result;
 use axum::{
     Router,
+    extract::State,
     response::IntoResponse,
     routing::{get, post},
 };
@@ -12,7 +13,11 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
 use crate::{
-    core::{account::local::get_root_user_details, init_account, storage::db::init_db},
+    core::{
+        account::local::get_root_user_details,
+        init_account,
+        storage::db::{DbconnAsync, init_db},
+    },
     daemon::{ApiJson, ApiResponse, AppError, AppState},
     utils::config::{
         ConfigProvider, DefaultProvider, InferenceConfig, InvalidSetting, LlamaSetting,
@@ -142,6 +147,7 @@ struct DataPathRequest {
 }
 
 async fn set_data_path(
+    State(state): State<Arc<AppState>>,
     ApiJson(body): ApiJson<DataPathRequest>,
 ) -> Result<impl IntoResponse, AppError> {
     let path = body.path.trim();
@@ -158,6 +164,7 @@ async fn set_data_path(
     let db_conn = init_db().map_err(|err| {
         AppError::InternalServerError(format!("Couldn't initialize storage in {path}: {err}"))
     })?;
+
     let config = get_or_create_config(DefaultProvider)
         .map_err(|err| AppError::InternalServerError(format!("Couldn't use config.toml: {err}")))?;
     let root_user = get_root_user_details(&config).map_err(|err| {
@@ -168,6 +175,12 @@ async fn set_data_path(
             AppError::InternalServerError(format!("Couldn't sync account to storage: {err}"))
         })?;
     }
+
+    // Updating the appstate conns
+    *state.async_db_conn.write().await = DbconnAsync {
+        chat: db_conn.chat.into(),
+        common: db_conn.common.into(),
+    };
     Ok(ApiResponse::success(
         json!({ "path": path, "message": message }),
     ))
