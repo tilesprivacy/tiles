@@ -2,6 +2,7 @@
 
 use std::{env, error::Error, path::PathBuf};
 
+use anyhow::anyhow;
 use clap::{Args, CommandFactory, Parser, Subcommand};
 use serde_json::{Map, Value, json};
 use tiles::{
@@ -63,6 +64,7 @@ const CLI_HELP_TEMPLATE: &str = concat!(
     "    service   Run Tiles in the background from login\n",
     "    network   Configure Tiles network\n\n",
     "Options:\n",
+    "  -v, --verbose    Show the full error chain when a run fails\n",
     "  -h, --help       Show help\n",
     "  -V, --version    Show version\n\n",
     "Documentation: https://tiles.run/book\n",
@@ -190,6 +192,10 @@ enum SystemCommands {
 
 #[derive(Debug, Args)]
 struct RunFlags {
+    /// Show the full error chain when a run fails
+    #[arg(short, long)]
+    verbose: bool,
+
     // Future flags go here:
     // #[arg(long, default_value_t = 6969)]
     // port: u16,
@@ -477,6 +483,14 @@ enum AtCommands {
     Logout,
 }
 
+fn run_error(err: anyhow::Error, verbose: bool) -> anyhow::Error {
+    if verbose {
+        err.context("Tiles failed to run")
+    } else {
+        anyhow!("Tiles failed to run: {}", err.root_cause())
+    }
+}
+
 #[tokio::main]
 pub async fn main() -> Result<(), Box<dyn Error>> {
     build_logger();
@@ -519,7 +533,7 @@ pub async fn main() -> Result<(), Box<dyn Error>> {
             if !cli.flags.no_repl {
                 tiles_cli::run(&api, options)
                     .await
-                    .inspect_err(|e| eprintln!("Tiles failed to run due to {:?}", e))?;
+                    .map_err(|err| run_error(err, cli.flags.verbose))?;
             }
         }
         Some(Commands::GettingStarted(GettingStartedCommands::Run {
@@ -540,7 +554,7 @@ pub async fn main() -> Result<(), Box<dyn Error>> {
 
             tiles_cli::run(&api, options)
                 .await
-                .inspect_err(|e| eprintln!("Tiles failed to run due to {:?}", e))?;
+                .map_err(|err| run_error(err, cli.flags.verbose || flags.verbose))?;
         }
         Some(Commands::GettingStarted(GettingStartedCommands::Ui { web })) => {
             if !web && web::open_desktop_app() {
