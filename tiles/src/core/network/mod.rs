@@ -419,7 +419,9 @@ async fn handle_device_link_events(
 
             let conn = get_db_conn(&DBTYPE::COMMON)?;
 
-            if let Err(err) = add_token(peer_delegation_token, &conn, nickname.as_deref()) {
+            if let Err(err) =
+                add_token(peer_delegation_token, conn.into(), nickname.as_deref()).await
+            {
                 let err_reason = format!("adding peer delegation token failed due to {:?}", err);
 
                 return handle_device_link_rejection_by_listener(
@@ -567,7 +569,7 @@ async fn verify_invocation_token(auth_token: &str, msg: &NetworkMessage) -> Resu
     {
         return Err(anyhow!("Invocation token not belong to sender"));
     }
-    verify_invocation(invocation).await
+    verify_invocation(invocation, get_db_conn(&DBTYPE::COMMON)?.into()).await
 }
 
 // TODO: A utils fn, shld be moved somewhere..
@@ -710,6 +712,7 @@ pub async fn initiate_device_linking(link_token: &str, gossip: Gossip) -> Result
     let delegated_tokens =
         fetch_delegated_tokens(&delegation_token.aud_did, &conn, Some(TokenType::Linked))?;
 
+    let async_conn: tokio_rusqlite::Connection = conn.into();
     // Checking if this device already has a powerline ucan token to the issuer. If yes, send it. Else create a reverse ucan token that delegates all the caps to A
     let peer_delegation_token = if let Some(issuer_delegated_token) = delegated_tokens
         .into_iter()
@@ -722,13 +725,14 @@ pub async fn initiate_device_linking(link_token: &str, gossip: Gossip) -> Result
             &delegation_token.did,
             user.username.as_deref(),
             Capability::All,
+            async_conn.clone(),
         )
         .await?
     };
 
     // create invocation token
     let invocation_token =
-        create_invocation_token(vec![link_token], conn.into(), Capability::All).await?;
+        create_invocation_token(vec![link_token], async_conn, Capability::All).await?;
 
     let device_link_topic = format!("tiles:{}", delegation_token.did);
     let device_link_topic_id = create_topic_id(&device_link_topic);

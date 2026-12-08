@@ -511,6 +511,7 @@ async fn create_share_token(handle: Option<String>) -> Result<String, AppError> 
                     command: RemoteInferenceCapsCommand::Use,
                 },
             ),
+            common_db_conn.into(),
         )
         .await
         .map_err(|err| AppError::CannotProcess(err.to_string()))?;

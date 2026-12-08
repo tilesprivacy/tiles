@@ -576,13 +576,8 @@ async fn process_connect_params(
 ) -> Result<(EndpointId, String)> {
     // try to parse it as a ucan token, if parse, add_token, then return DID
     let did = if let Ok(token) = Token::parse_ucan_delegation(&conn_params.connect_param) {
-        db_conn
-            .call(move |conn| {
-                let nickname = token.nickname.as_deref();
-                add_token(&token.token, conn, nickname)
-            })
-            .await
-            .map_err(call_error)?;
+        let nickname = token.nickname.as_deref();
+        add_token(&token.token, db_conn.clone(), nickname).await?;
         token.did
     } else {
         db_conn
@@ -630,7 +625,7 @@ async fn verify_invocation_token_for_consume_with_conn(
     if invocation.issuer().as_str() != peer_did || invocation.subject().as_str() != user.user_id {
         bail!("Invocation issuer or subject is wrong");
     }
-    verify_invocation_with_conn(invocation, conn).await
+    verify_invocation_with_conn(invocation, conn.into()).await
 }
 
 async fn request_auth_to_host(connection: Connection, token_bytes: &[u8]) -> Result<()> {
@@ -751,7 +746,21 @@ mod tests {
             .await?;
         if store_proof {
             let encoded = data_encoding::BASE64.encode(delegation.encoded());
-            add_token(&encoded, &db.common, None)?;
+            let token = Token::parse_ucan_delegation(&encoded)?;
+            db.common.execute(
+                "INSERT INTO tokens (id, did, token, cid, created_at, updated_at, type, aud_did, nickname) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                tokio_rusqlite::rusqlite::params![
+                    token.id,
+                    token.did,
+                    token.token,
+                    token.cid,
+                    token.created_at as f64,
+                    token.updated_at as f64,
+                    token.r#type,
+                    token.aud_did,
+                    token.nickname,
+                ],
+            )?;
         }
 
         let subject = if wrong_subject {

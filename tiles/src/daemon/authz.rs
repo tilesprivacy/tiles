@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use anyhow::Result;
-use axum::{Router, response::IntoResponse, routing::post};
+use axum::{Router, extract::State, response::IntoResponse, routing::post};
 use axum_macros::debug_handler;
 use serde::{Deserialize, Serialize};
 
@@ -68,12 +68,18 @@ pub fn authz_router() -> Router<Arc<AppState>> {
 
 #[debug_handler]
 pub async fn create_token(
+    State(state): State<Arc<AppState>>,
     ApiJson(create_token_req): ApiJson<TokenCreateRequest>,
 ) -> Result<impl IntoResponse, AppError> {
+    let common_conn = {
+        let db = state.async_db_conn.read().await;
+        db.common.clone()
+    };
     let token = crate::core::account::authz::token::create_token(
         &create_token_req.aud_did,
         create_token_req.aud_nickname.as_deref(),
         create_token_req.capability,
+        common_conn,
     )
     .await
     .map_err(|e| {
@@ -89,15 +95,19 @@ pub async fn create_token(
 
 #[debug_handler]
 pub async fn add_token(
+    State(state): State<Arc<AppState>>,
     ApiJson(add_token_req): ApiJson<TokenAddRequest>,
 ) -> Result<impl IntoResponse, AppError> {
-    let common_db_conn = get_db_conn(&crate::core::storage::db::DBTYPE::COMMON)
-        .map_err(|e| AppError::InternalServerError(e.to_string()))?;
+    let common_conn = {
+        let db = state.async_db_conn.read().await;
+        db.common.clone()
+    };
     let token = crate::core::account::authz::token::add_token(
         &add_token_req.delegated_token,
-        &common_db_conn,
+        common_conn,
         add_token_req.issuer_nickname.as_deref(),
     )
+    .await
     .map_err(|e| AppError::CannotProcess(e.to_string()))?;
 
     Ok(ApiResponse::success(token))
