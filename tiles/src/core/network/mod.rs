@@ -31,10 +31,14 @@ use crate::{
     core::{
         account::{
             self,
-            authz::capability::Capability,
-            authz::token::{
-                Token, TokenType, add_token, create_auth_invocation_token, create_invocation_token,
-                create_token, fetch_delegated_tokens, parse_invocation_token, verify_invocation,
+            authz::{
+                TokenCreateRequest,
+                capability::Capability,
+                token::{
+                    POWERLINE_EXPIRATION_SECS, Token, TokenType, add_token,
+                    create_auth_invocation_token, create_invocation_token, create_token,
+                    fetch_delegated_tokens, parse_invocation_token, verify_invocation,
+                },
             },
             get_did_from_public_key, get_public_key_from_did, get_random_bytes,
             local::{User, get_app_secret_key, get_current_user},
@@ -722,9 +726,12 @@ pub async fn initiate_device_linking(link_token: &str, gossip: Gossip) -> Result
     } else {
         // create a reverse delegated token
         create_token(
-            &delegation_token.did,
-            user.username.as_deref(),
-            Capability::All,
+            TokenCreateRequest {
+                aud_nickname: user.username.clone(),
+                capability: Capability::All,
+                aud_did: delegation_token.did.clone(),
+                expiration_from_now_secs: POWERLINE_EXPIRATION_SECS,
+            },
             async_conn.clone(),
         )
         .await?

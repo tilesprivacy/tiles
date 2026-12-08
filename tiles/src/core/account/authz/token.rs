@@ -11,7 +11,10 @@ use std::{
 use crate::{
     core::{
         account::{
-            authz::capability::{Capability, generate_commands_and_predicates},
+            authz::{
+                TokenCreateRequest,
+                capability::{Capability, generate_commands_and_predicates},
+            },
             get_signing_key,
             local::{ACCOUNT, fetch_token_by_cid, get_current_user},
         },
@@ -39,6 +42,9 @@ use tokio_rusqlite::rusqlite::{
 use uuid::Uuid;
 #[derive(Debug)]
 pub struct SameDidDelegation();
+
+// for powerline users (linked devices) the token expiration in 1 year
+pub const POWERLINE_EXPIRATION_SECS: u64 = 86400 * 365;
 
 /// Token schema
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -148,9 +154,7 @@ impl std::fmt::Display for SameDidDelegation {
 
 /// Create a Token which has ucan token string for the given `aud_did` with the given `Capability`
 pub async fn create_token(
-    aud_did: &str,
-    nickname: Option<&str>,
-    capability: Capability,
+    params: TokenCreateRequest,
     common_db_conn: tokio_rusqlite::Connection,
 ) -> Result<Token> {
     let user = common_db_conn
@@ -158,7 +162,7 @@ pub async fn create_token(
         .await
         .map_err(call_error)?;
 
-    validate_delegation_target(&user.user_id, aud_did)?;
+    validate_delegation_target(&user.user_id, &params.aud_did)?;
     let app_name = get_app_name();
     let signing_key = get_signing_key(&app_name, &user.user_id)
         .map_err(|e| anyhow!("Failed to process the key from keychain: {}", e))?;
@@ -168,8 +172,7 @@ pub async fn create_token(
         .map_err(|_| anyhow!("Failed to convert the key to Ed25519"))?;
     log::info!("issuer did {}", issuer.ed25519_did());
 
-    let token =
-        generate_delegation_token(issuer, aud_did, nickname, capability, common_db_conn).await?;
+    let token = generate_delegation_token(issuer, params, common_db_conn).await?;
     Ok(token)
 }
 
@@ -183,6 +186,13 @@ pub async fn add_token(
         .context("Delegation token is in invalid base64")?;
     let delegation: Delegation<Ed25519Signature> =
         serde_ipld_dagcbor::from_slice(&delegation_token_bytes).context("Invalid Delegation")?;
+
+    if delegation
+        .expiration()
+        .is_some_and(|expiration| expiration <= Timestamp::now())
+    {
+        bail!("Delegation token has expired");
+    }
 
     // if delegation command list is empty, that means powerline
     let token_type = if delegation.command().0.is_empty() {
@@ -203,23 +213,27 @@ pub async fn add_token(
 /// Generates a UCAN delegation token and saves it in the DB
 async fn generate_delegation_token(
     issuer: Ed25519Signer,
-    aud_did: &str,
-    nickname: Option<&str>,
-    capabilities: Capability,
+    params: TokenCreateRequest,
     common_db_conn: tokio_rusqlite::Connection,
 ) -> Result<Token> {
-    let aud_did = Did::from_str(aud_did)?;
+    if params.expiration_from_now_secs == 0 {
+        return Err(anyhow!(
+            "Token expiration must be greater than zero seconds"
+        ));
+    }
+    let expiration = SystemTime::now()
+        .checked_add(Duration::from_secs(params.expiration_from_now_secs))
+        .ok_or_else(|| anyhow!("Token expiration is too large"))?;
+
+    let aud_did = Did::from_str(&params.aud_did)?;
     let subject = Subject::Specific(Did::from_str(&issuer.ed25519_did().to_string())?);
-    let (commands, predicates, token_type) = generate_commands_and_predicates(capabilities);
+    let (commands, predicates, token_type) = generate_commands_and_predicates(params.capability);
     let delegation = DelegationBuilder::<Ed25519Signature>::new()
         .issuer(issuer)
         .audience(&aud_did)
         .subject(subject)
         .policy(predicates)
-        //TODO: generating token with an expiry of an year, assuming this is for powerline user, will make it configurable when we do on-demand remote_inference
-        .expiration(Timestamp::new(
-            SystemTime::now() + Duration::from_secs(86400 * 365),
-        )?)
+        .expiration(Timestamp::new(expiration)?)
         .command(commands)
         .try_build()
         .await
@@ -229,7 +243,7 @@ async fn generate_delegation_token(
     let nickname = if matches!(token_type, TokenType::Linked) {
         None
     } else {
-        nickname.map(str::to_owned)
+        params.aud_nickname
     };
     let delegation_token = common_db_conn
         .call(move |conn| {
@@ -410,17 +424,6 @@ fn is_valid_delegation_for_invocation_command(
 
     let is_time_valid = TimeRange::from(delegation).check(&Timestamp::now()).is_ok();
     delegation.audience().as_str() == user_did && inv_cmds.starts_with(del_cmds) && is_time_valid
-} // TODO: Later add more validations as in  expiry, signature or are theses
-// done while parsingto a Delegation struct
-pub fn is_valid_delegation(token: &str) -> Result<()> {
-    if let Ok(token_bytes) = data_encoding::BASE64.decode(token.as_bytes())
-        && let Ok(_delegation) =
-            serde_ipld_dagcbor::from_slice::<Delegation<Ed25519Signature>>(&token_bytes)
-    {
-        Ok(())
-    } else {
-        Err(anyhow!("Invalid UCAN token"))
-    }
 }
 
 async fn generate_invocation_token(
@@ -631,6 +634,55 @@ mod tests {
         assert_eq!(error.to_string(), "Cannot delegate to oneself");
     }
 
+    #[test]
+    fn token_create_request_rejects_invalid_expiration_values() {
+        let valid_request = json!({
+            "aud_did": "did:key:z6Mkp1F7iJfUaj8Yp9nBNEvL3pCz42QBHtzaV4JQw3xjn5ww",
+            "aud_nickname": null,
+            "capability": { "type": "all" },
+            "expiration_from_now_secs": 60,
+        });
+        assert!(serde_json::from_value::<TokenCreateRequest>(valid_request).is_ok());
+
+        for expiration in [json!(-1), json!(1.5), json!("60"), json!(null)] {
+            let request = json!({
+                "aud_did": "did:key:z6Mkp1F7iJfUaj8Yp9nBNEvL3pCz42QBHtzaV4JQw3xjn5ww",
+                "aud_nickname": null,
+                "capability": { "type": "all" },
+                "expiration_from_now_secs": expiration,
+            });
+
+            assert!(
+                serde_json::from_value::<TokenCreateRequest>(request).is_err(),
+                "expiration {expiration} must be rejected"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn generate_token_rejects_invalid_expiration() {
+        let signer = Ed25519Signer::import(&[80; 32]).await.unwrap();
+        let db_conn = setup_db_conn_v2();
+        let _user = create_dummy_user(&db_conn.common, None);
+        let db_conn_async: tokio_rusqlite::Connection = db_conn.common.into();
+
+        for seconds in [0, u64::MAX] {
+            let result = generate_delegation_token(
+                signer.clone(),
+                TokenCreateRequest {
+                    aud_did: "did:key:z6Mkp1F7iJfUaj8Yp9nBNEvL3pCz42QBHtzaV4JQw3xjn5ww".to_owned(),
+                    aud_nickname: None,
+                    capability: Capability::All,
+                    expiration_from_now_secs: seconds,
+                },
+                db_conn_async.clone(),
+            )
+            .await;
+
+            assert!(result.is_err(), "expiration {seconds} must be rejected");
+        }
+    }
+
     #[tokio::test]
     async fn test_generate_token() {
         let signer = Ed25519Signer::import(&[80; 32]).await.unwrap();
@@ -638,9 +690,12 @@ mod tests {
         let _user = create_dummy_user(&db_conn.common, None);
         let token = generate_delegation_token(
             signer,
-            "did:key:z6Mkp1F7iJfUaj8Yp9nBNEvL3pCz42QBHtzaV4JQw3xjn5ww",
-            None,
-            Capability::All,
+            TokenCreateRequest {
+                aud_did: "did:key:z6Mkp1F7iJfUaj8Yp9nBNEvL3pCz42QBHtzaV4JQw3xjn5ww".to_owned(),
+                aud_nickname: None,
+                capability: Capability::All,
+                expiration_from_now_secs: POWERLINE_EXPIRATION_SECS,
+            },
             db_conn.common.into(),
         )
         .await;
@@ -671,9 +726,12 @@ mod tests {
         let db_conn = setup_db_conn_v2();
         let token = generate_delegation_token(
             signer,
-            "did:ka",
-            None,
-            Capability::All,
+            TokenCreateRequest {
+                aud_did: "did:ka".to_owned(),
+                aud_nickname: None,
+                capability: Capability::All,
+                expiration_from_now_secs: POWERLINE_EXPIRATION_SECS,
+            },
             db_conn.common.into(),
         )
         .await;
@@ -690,12 +748,15 @@ mod tests {
         let _user = create_dummy_user(&db.common, None);
         let token = generate_delegation_token(
             signer,
-            audience_did,
-            Some("alice"),
-            Capability::Sync(SyncCaps {
-                session_ids: None,
-                command: SyncCapsCommand::Push,
-            }),
+            TokenCreateRequest {
+                aud_did: audience_did.to_owned(),
+                aud_nickname: Some("alice".to_owned()),
+                capability: Capability::Sync(SyncCaps {
+                    session_ids: None,
+                    command: SyncCapsCommand::Push,
+                }),
+                expiration_from_now_secs: POWERLINE_EXPIRATION_SECS,
+            },
             db.common.into(),
         )
         .await
@@ -967,6 +1028,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn add_token_rejects_expired_delegation_without_saving_it() {
+        let signer = Ed25519Signer::import(&[80; 32]).await.unwrap();
+        let subject = Subject::Specific(Did::from_str(&signer.ed25519_did().to_string()).unwrap());
+        let audience =
+            Did::from_str("did:key:z6Mkp1F7iJfUaj8Yp9nBNEvL3pCz42QBHtzaV4JQw3xjn5ww").unwrap();
+        let (commands, predicates, _) = generate_commands_and_predicates(Capability::All);
+        let delegation = DelegationBuilder::<Ed25519Signature>::new()
+            .issuer(signer)
+            .audience(&audience)
+            .subject(subject)
+            .policy(predicates)
+            .expiration(Timestamp::new(SystemTime::now() - Duration::from_secs(60)).unwrap())
+            .command(commands)
+            .try_build()
+            .await
+            .unwrap();
+        let token = data_encoding::BASE64.encode(&serde_ipld_dagcbor::to_vec(&delegation).unwrap());
+
+        let db = setup_db_conn_v2();
+        let _user = create_dummy_user(&db.common, None);
+        let db_conn: tokio_rusqlite::Connection = db.common.into();
+
+        let error = add_token(&token, db_conn.clone(), None).await.unwrap_err();
+        assert_eq!(error.to_string(), "Delegation token has expired");
+        let saved_tokens = db_conn
+            .call(|conn| fetch_tokens(conn, TokenQueryOptions::default()))
+            .await
+            .unwrap();
+        assert!(saved_tokens.is_empty());
+    }
+
+    #[tokio::test]
     async fn test_invocation_verification() {
         let db_conn = setup_db_conn_v2();
         let issued_signer = Ed25519Signer::import(&[80; 32]).await.unwrap();
@@ -975,9 +1068,12 @@ mod tests {
         let db_conn_async: tokio_rusqlite::Connection = db_conn.common.into();
         let token_delegated = generate_delegation_token(
             issued_signer,
-            &audience_signer.ed25519_did().to_string(),
-            None,
-            Capability::All,
+            TokenCreateRequest {
+                aud_did: audience_signer.ed25519_did().to_string(),
+                aud_nickname: None,
+                capability: Capability::All,
+                expiration_from_now_secs: POWERLINE_EXPIRATION_SECS,
+            },
             db_conn_async.clone(),
         )
         .await
@@ -1028,12 +1124,15 @@ mod tests {
         let db_conn_async: tokio_rusqlite::Connection = db_conn.common.into();
         let token_delegated = generate_delegation_token(
             issued_signer,
-            &audience_signer.ed25519_did().to_string(),
-            None,
-            Capability::Sync(SyncCaps {
-                session_ids: None,
-                command: SyncCapsCommand::All,
-            }),
+            TokenCreateRequest {
+                aud_did: audience_signer.ed25519_did().to_string(),
+                aud_nickname: None,
+                capability: Capability::Sync(SyncCaps {
+                    session_ids: None,
+                    command: SyncCapsCommand::All,
+                }),
+                expiration_from_now_secs: POWERLINE_EXPIRATION_SECS,
+            },
             db_conn_async.clone(),
         )
         .await
@@ -1077,12 +1176,15 @@ mod tests {
         let _user = create_dummy_user(&db_conn.common, None);
         let token_delegated = generate_delegation_token(
             issued_signer,
-            &audience_signer.ed25519_did().to_string(),
-            None,
-            Capability::Sync(SyncCaps {
-                session_ids: None,
-                command: SyncCapsCommand::Pull,
-            }),
+            TokenCreateRequest {
+                aud_did: audience_signer.ed25519_did().to_string(),
+                aud_nickname: None,
+                capability: Capability::Sync(SyncCaps {
+                    session_ids: None,
+                    command: SyncCapsCommand::Pull,
+                }),
+                expiration_from_now_secs: POWERLINE_EXPIRATION_SECS,
+            },
             db_conn.common.into(),
         )
         .await

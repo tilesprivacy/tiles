@@ -12,7 +12,8 @@ http:
       {
         "aud_did": "did:key:z6Mkp1F7iJfUaj8Yp9nBNEvL3pCz42QBHtzaV4JQw3xjn5ww",
         "capability": {"type": "all"},
-        "aud_nickname": "optional"
+        "aud_nickname": "optional",
+        "expiration_from_now_secs": 31536000
       }
   auth: inherit
 
