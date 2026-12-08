@@ -239,7 +239,7 @@ fn validate_delegation_target(
 
 /// Saves the token and also tries to create the peer mentioned in the
 /// delegation
-pub fn save_token<S: Signature>(
+fn save_token<S: Signature>(
     conn: &Connection,
     delegation: Delegation<S>,
     nickname: Option<&str>,
