@@ -34,6 +34,15 @@ pub struct DbconnAsync {
     pub chat: tokio_rusqlite::Connection,
     pub common: tokio_rusqlite::Connection,
 }
+
+impl DbconnAsync {
+    pub fn from(db_conn: Dbconn) -> Self {
+        Self {
+            chat: db_conn.chat.into(),
+            common: db_conn.common.into(),
+        }
+    }
+}
 // DEFINE MIGRATIONS
 
 const COMMON_MIGRATION_ARRAY: &[M] = &[
