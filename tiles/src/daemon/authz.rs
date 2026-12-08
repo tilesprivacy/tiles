@@ -9,24 +9,17 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     core::{
-        account::authz::capability::Capability,
-        account::authz::token::{SameDidDelegation, TokenQueryOptions, TokenType, fetch_tokens},
-        account::local::{self, UserQueryOptions, fetch_users, get_current_user, update_user},
+        account::{
+            authz::{
+                TokenCreateRequest,
+                token::{SameDidDelegation, TokenQueryOptions, TokenType, fetch_tokens},
+            },
+            local::{self, UserQueryOptions, fetch_users, get_current_user, update_user},
+        },
         storage::db::get_db_conn,
     },
     daemon::{ApiJson, ApiResponse, AppError, AppState, SimpleResponse},
 };
-
-/// Request format for `/create-token`
-/// - aud_did: receiver DID,
-/// - capability: Define the capability the token should be authorized for.
-/// - aud_nickname (Optional): Nickname, which can be used to identify the peer who you want to delegate the token, easily
-#[derive(Deserialize, Serialize)]
-pub struct TokenCreateRequest {
-    aud_did: String,
-    capability: Capability,
-    aud_nickname: Option<String>,
-}
 
 /// Request format for `/add-token`
 /// - delegated_token: The delegated token string,
@@ -75,20 +68,15 @@ pub async fn create_token(
         let db = state.async_db_conn.read().await;
         db.common.clone()
     };
-    let token = crate::core::account::authz::token::create_token(
-        &create_token_req.aud_did,
-        create_token_req.aud_nickname.as_deref(),
-        create_token_req.capability,
-        common_conn,
-    )
-    .await
-    .map_err(|e| {
-        if e.downcast_ref::<SameDidDelegation>().is_some() {
-            AppError::BadRequest("Audience DID cannot be same as user DID".to_string())
-        } else {
-            AppError::CannotProcess(e.to_string())
-        }
-    })?;
+    let token = crate::core::account::authz::token::create_token(create_token_req, common_conn)
+        .await
+        .map_err(|e| {
+            if e.downcast_ref::<SameDidDelegation>().is_some() {
+                AppError::BadRequest("Audience DID cannot be same as user DID".to_string())
+            } else {
+                AppError::CannotProcess(e.to_string())
+            }
+        })?;
 
     Ok(ApiResponse::success(token))
 }

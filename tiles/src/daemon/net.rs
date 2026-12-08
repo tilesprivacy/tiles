@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::core::account::authz::{
+    TokenCreateRequest,
     capability::{RemoteInferenceCaps, RemoteInferenceCapsCommand},
     token::create_token,
 };
@@ -428,6 +429,11 @@ pub async fn share_remote_inference(
     // Checking if inference server is running
     ping_server().await?;
 
+    if params.handle.is_some() && params.expire_time_from_now.is_none() {
+        return Err(AppError::BadRequest(
+            "Expiration time cannot be empty when handle is provided".to_string(),
+        ));
+    }
     share_remote_inference_ready(state, params).await
 }
 
@@ -474,7 +480,7 @@ async fn share_remote_inference_ready(
             ));
         }
 
-        let ticket = create_share_token(params.handle).await?;
+        let ticket = create_share_token(params).await?;
         let mut token_guard = net_state
             .remote_inference
             .host_disconnect_token
@@ -496,21 +502,24 @@ async fn share_remote_inference_ready(
     }
 }
 
-async fn create_share_token(handle: Option<String>) -> Result<String, AppError> {
-    if let Some(peer_handle) = handle {
+async fn create_share_token(share_params: ShareRemoteInferenceParams) -> Result<String, AppError> {
+    if let Some(peer_handle) = share_params.handle {
         let common_db_conn = get_db_conn(&crate::core::storage::db::DBTYPE::COMMON)
             .map_err(|err| AppError::InternalServerError(err.to_string()))?;
 
         let did = get_did_from_device_handle(peer_handle, &common_db_conn)
             .map_err(|err| AppError::BadRequest(err.to_string()))?;
         let token = create_token(
-            &did,
-            None,
-            crate::core::account::authz::capability::Capability::RemoteInference(
-                RemoteInferenceCaps {
-                    command: RemoteInferenceCapsCommand::Use,
-                },
-            ),
+            TokenCreateRequest {
+                aud_did: did,
+                aud_nickname: None,
+                capability: crate::core::account::authz::capability::Capability::RemoteInference(
+                    RemoteInferenceCaps {
+                        command: RemoteInferenceCapsCommand::Use,
+                    },
+                ),
+                expiration_from_now_secs: share_params.expire_time_from_now.unwrap_or_default(),
+            },
             common_db_conn.into(),
         )
         .await
