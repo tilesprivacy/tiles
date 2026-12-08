@@ -6,10 +6,22 @@ use std::time::Duration;
 use iroh_base::EndpointId;
 use iroh_relay::server::{Access, AccessControl, ClientRequest, ConnectionId};
 use reqwest::StatusCode;
-use tracing::warn;
+use serde::Deserialize;
+use tracing::{info, warn};
 use url::Url;
 
 const TIMEOUT: Duration = Duration::from_secs(5);
+const UNAVAILABLE: &str = "relay_unavailable";
+
+#[derive(Deserialize)]
+struct Denied {
+    error: DeniedBody,
+}
+
+#[derive(Deserialize)]
+struct DeniedBody {
+    code: String,
+}
 
 #[derive(Debug)]
 pub(crate) struct TilesAccess {
@@ -29,7 +41,7 @@ impl TilesAccess {
             .unwrap_or_else(PoisonError::into_inner)
     }
 
-    async fn allowed(&self, id: EndpointId) -> reqwest::Result<bool> {
+    async fn ask(&self, id: EndpointId) -> reqwest::Result<(StatusCode, String)> {
         let response = self
             .client
             .post(self.url.clone())
@@ -37,23 +49,36 @@ impl TilesAccess {
             .timeout(TIMEOUT)
             .send()
             .await?;
-        Ok(response.status() == StatusCode::OK && response.text().await? == "true")
+        let status = response.status();
+        Ok((status, response.text().await?))
     }
 }
 
 impl AccessControl for TilesAccess {
     async fn on_connect(&self, request: &ClientRequest) -> Access {
         let id = request.endpoint_id();
-        match self.allowed(id).await {
-            Ok(true) => {
+        let reason = match self.ask(id).await {
+            Ok((status, body)) if status == StatusCode::OK && body == "true" => {
                 *self.lock().entry(id).or_default() += 1;
-                Access::Allow
+                return Access::Allow;
             }
-            Ok(false) => Access::Deny { reason: None },
+            Ok((status, body)) => match serde_json::from_str::<Denied>(&body) {
+                Ok(denied) => {
+                    info!(endpoint = %id.fmt_short(), reason = %denied.error.code, "denied");
+                    denied.error.code
+                }
+                Err(_) => {
+                    warn!(endpoint = %id.fmt_short(), %status, "access check got an unexpected response");
+                    UNAVAILABLE.into()
+                }
+            },
             Err(err) => {
                 warn!(endpoint = %id.fmt_short(), "access check failed: {err:#}");
-                Access::Deny { reason: None }
+                UNAVAILABLE.into()
             }
+        };
+        Access::Deny {
+            reason: Some(reason),
         }
     }
 
