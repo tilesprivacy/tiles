@@ -32,9 +32,9 @@ use crate::{
         account::{
             self, get_did_from_public_key, get_public_key_from_did, get_random_bytes,
             local::{
-                Capability, Token, TokenType, User, add_token, create_invocation_token,
-                create_token, fetch_delegated_tokens, get_app_secret_key, get_current_user,
-                parse_invocation_token, verify_invocation,
+                Capability, Token, TokenType, User, add_token, create_auth_invocation_token,
+                create_invocation_token, create_token, fetch_delegated_tokens, get_app_secret_key,
+                get_current_user, parse_invocation_token, verify_invocation,
             },
         },
         chats::{SyncOp, create_db_channel, get_last_row_counter},
@@ -568,18 +568,8 @@ async fn verify_invocation_token(auth_token: &str, msg: &NetworkMessage) -> Resu
     verify_invocation(invocation).await
 }
 
-async fn create_auth_invocation_token(
-    subject_did: &str,
-    common_conn: tokio_rusqlite::rusqlite::Connection,
-) -> Result<String> {
-    let delegated_tokens = fetch_delegated_tokens(subject_did, &common_conn, None)?;
+// TODO: A utils fn, shld be moved somewhere..
 
-    create_invocation_token(
-        delegated_tokens.iter().map(|t| t.token.as_str()).collect(),
-        common_conn,
-    )
-    .await
-}
 /// Creats an Iroh endpoint. All the tiles communication references this endpoint
 pub async fn create_endpoint(user: &account::local::User) -> Result<Endpoint> {
     info!("Creating endpoint for {}", user.user_id);
@@ -589,21 +579,32 @@ pub async fn create_endpoint(user: &account::local::User) -> Result<Endpoint> {
         &user.user_id,
         user.username.as_ref().unwrap_or(&user.user_id),
     );
-    if !cfg!(debug_assertions) {
+    // TODO: only reason this check if there is to prevent the keychain
+    // popup in dev. Dev key doesnt hav to be in keychain. While creating
+    // the private key, store it in file rather than keychain.
+    let endpoint = if !cfg!(debug_assertions) {
         let secret_key = get_app_secret_key(&user.user_id)?;
         Endpoint::builder(presets::N0)
             .user_data_for_address_lookup(UserData::try_from(usr_data.to_string())?)
             .secret_key(secret_key)
             .bind()
             .await
-            .map_err(<BindError as Into<anyhow::Error>>::into)
+            .map_err(<BindError as Into<anyhow::Error>>::into)?
     } else {
         Endpoint::builder(presets::N0)
             .user_data_for_address_lookup(UserData::try_from(usr_data.to_string())?)
             .bind()
             .await
-            .map_err(<BindError as Into<anyhow::Error>>::into)
-    }
+            .map_err(<BindError as Into<anyhow::Error>>::into)?
+    };
+    if tokio::time::timeout(Duration::from_secs(API_TIMEOUT as u64), endpoint.online())
+        .await
+        .is_err()
+    {
+        log::warn!("Not online, creating endpoint without relay")
+    };
+    log::info!("creating endpoint::Endpoint addr: {:?}", endpoint.addr());
+    Ok(endpoint)
 }
 
 /// Starts tiles network in background
@@ -724,7 +725,8 @@ pub async fn initiate_device_linking(link_token: &str, gossip: Gossip) -> Result
     };
 
     // create invocation token
-    let invocation_token = create_invocation_token(vec![link_token], conn).await?;
+    let invocation_token =
+        create_invocation_token(vec![link_token], conn.into(), Capability::All).await?;
 
     let device_link_topic = format!("tiles:{}", delegation_token.did);
     let device_link_topic_id = create_topic_id(&device_link_topic);
@@ -836,7 +838,8 @@ pub async fn sync(
             let (gossip_network_sender, gossip_network_receiver) = gossip_topic.split();
             let (caller_sender, mut caller_recv) = mpsc::channel::<NetworkApiEvent>(10);
 
-            let invocation_token = create_auth_invocation_token(did, common_conn).await?;
+            let invocation_token =
+                create_auth_invocation_token(did, common_conn.into(), Capability::All).await?;
 
             let chat_conn = get_db_conn(&DBTYPE::CHAT)?;
             let last_chat_counter = get_last_row_counter(&chat_conn, did)?;
@@ -933,10 +936,14 @@ pub fn get_full_alpns() -> Vec<Vec<u8>> {
 pub fn get_unshare_alpns() -> Vec<Vec<u8>> {
     vec![iroh_gossip::ALPN.to_vec(), iroh_blobs::ALPN.to_vec()]
 }
-pub fn create_endpoint_ticket(endpoint: Endpoint) -> String {
-    let addr = endpoint.addr();
-    info!("Endpoint addr:\n{:?}", addr);
-    EndpointTicket::from(addr).to_string()
+pub fn create_endpoint_ticket(endpoint: Endpoint, handle: Option<String>) -> String {
+    if handle.is_none() {
+        "".to_string()
+    } else {
+        let addr = endpoint.addr();
+        info!("Endpoint addr:\n{:?}", addr);
+        EndpointTicket::from(addr).to_string()
+    }
 }
 
 fn create_topic_id(topic_name: &str) -> TopicId {
@@ -1094,7 +1101,9 @@ async fn on_sync_start_event(
             fetch_last_row_counter(&sender_did, &sync_db_channel_sender).await?;
 
         let common_conn = get_db_conn(&DBTYPE::COMMON)?;
-        let invocation_token = create_auth_invocation_token(&msg.from_did, common_conn).await?;
+        let invocation_token =
+            create_auth_invocation_token(&msg.from_did, common_conn.into(), Capability::All)
+                .await?;
         let delta_info = NetworkMessage::new(
             &sync_helpers.user,
             msg.is_online,
@@ -1188,7 +1197,8 @@ async fn handle_sync_rejection_by_listener(
 ) -> Result<GossipLoopCode> {
     log::error!("{}", err);
     let common_conn = get_db_conn(&DBTYPE::COMMON)?;
-    let invocation_token = create_auth_invocation_token(&msg.from_did, common_conn).await?;
+    let invocation_token =
+        create_auth_invocation_token(&msg.from_did, common_conn.into(), Capability::All).await?;
 
     let session_id =
         get_sync_session_id(msg).ok_or_else(|| anyhow!("Failed to get sync session_id"))?;
@@ -1305,7 +1315,9 @@ async fn on_sync_send_delta_info(
         recvx.await??;
         info!("Diff applied successfully");
         let common_conn = get_db_conn(&DBTYPE::COMMON)?;
-        let invocation_token = create_auth_invocation_token(&msg.from_did, common_conn).await?;
+        let invocation_token =
+            create_auth_invocation_token(&msg.from_did, common_conn.into(), Capability::All)
+                .await?;
         // last_row_counter None means its end of sync relay
         if let Some(row_counter) = last_row_counter {
             // This block will be run by the initiator side

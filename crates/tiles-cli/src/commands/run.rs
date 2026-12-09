@@ -50,8 +50,8 @@ pub async fn run(api: &DaemonApi, options: RunOptions) -> Result<()> {
             .context("Failed to update llama config")?;
     }
 
-    if let Some(ticket) = options.remote.as_deref() {
-        let remote_task = connect_remote_inference(api, ticket).await?;
+    if let Some(connect_param) = options.remote.as_deref() {
+        let remote_task = connect_remote_inference(api, connect_param).await?;
         let mut guard = RemoteTaskGuard::new(remote_task);
         let result = run_repl(api, modelfile_text.as_deref(), true, false).await;
         guard.shutdown().await;

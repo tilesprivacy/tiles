@@ -4,8 +4,8 @@ use std::fmt;
 
 use anyhow::{Context, Result, anyhow, bail};
 use reqwest::{Client, RequestBuilder, Response, StatusCode, Url, header::CONTENT_TYPE};
-use serde::Deserialize;
 use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use crate::sse::take_raw_events_bytes;
@@ -228,7 +228,12 @@ pub(crate) const CLIENT_HEADER: &str = "x-tiles-client";
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct RemoteInferenceStatus {
     pub running: bool,
-    pub ticket: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, Default)]
+pub struct RemoteInferenceShare {
+    pub handle: Option<String>,
+    pub expire_time_from_now: Option<u64>,
 }
 
 /// Outcome of asking the daemon to load a model into the local inference server
@@ -899,9 +904,11 @@ impl DaemonApi {
     }
 
     /// Starts sharing local inference over the P2P network, returning the peer ticket
-    pub async fn share_remote_inference(&self) -> Result<String> {
+    pub async fn share_remote_inference(&self, params: RemoteInferenceShare) -> Result<String> {
+        let params_json =
+            serde_json::to_value(params).context("Failed to parse the remote inference params")?;
         let res = self
-            .post_empty("/v1/tilekit/net/inference/share")
+            .post_json("/v1/tilekit/net/inference/share", &params_json)
             .send()
             .await
             .context("Could not reach the Tiles daemon")?;
@@ -946,12 +953,12 @@ impl DaemonApi {
     /// `connected` and keeping the stream task alive until the caller aborts it
     pub async fn connect_remote_inference(
         &self,
-        token: &str,
+        connect_param: &str,
     ) -> Result<tokio::task::JoinHandle<()>> {
         let response = self
             .post_json(
                 "/v1/tilekit/net/inference/connect",
-                &json!({ "token": token }),
+                &json!({ "connect_param": connect_param}),
             )
             .send()
             .await
@@ -2146,13 +2153,15 @@ mod tests {
             .await;
 
         let api = api_for(&server);
-        assert_eq!(api.share_remote_inference().await.unwrap(), "ticket-123");
+        assert_eq!(
+            api.share_remote_inference(RemoteInferenceShare::default())
+                .await
+                .unwrap(),
+            "ticket-123"
+        );
         assert_eq!(
             api.fetch_remote_inference_status().await.unwrap(),
-            RemoteInferenceStatus {
-                running: true,
-                ticket: Some("ticket-123".to_owned()),
-            }
+            RemoteInferenceStatus { running: true }
         );
         assert_eq!(
             api.unshare_remote_inference().await.unwrap(),
@@ -2169,7 +2178,7 @@ mod tests {
         let ok_server = MockServer::start().await;
         Mock::given(method("POST"))
             .and(path("/v1/tilekit/net/inference/connect"))
-            .and(body_json(json!({ "token": "good-ticket" })))
+            .and(body_json(json!({ "connect_param": "good-ticket" })))
             .respond_with(
                 ResponseTemplate::new(200)
                     .insert_header("content-type", "text/event-stream")
@@ -2188,7 +2197,7 @@ mod tests {
         let err_server = MockServer::start().await;
         Mock::given(method("POST"))
             .and(path("/v1/tilekit/net/inference/connect"))
-            .and(body_json(json!({ "token": "bad-ticket" })))
+            .and(body_json(json!({ "connect_param": "bad-ticket" })))
             .respond_with(
                 ResponseTemplate::new(200)
                     .insert_header("content-type", "text/event-stream")

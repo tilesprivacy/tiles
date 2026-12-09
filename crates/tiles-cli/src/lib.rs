@@ -11,7 +11,7 @@ mod sse;
 
 pub use api::{
     AgentModelInfo, AgentState, AtprotoAccount, DaemonApi, LocalAccount, ModelLoadOutcome,
-    PromptEvent, RemoteInferenceStatus, Session, Skill,
+    PromptEvent, RemoteInferenceShare, RemoteInferenceStatus, Session, Skill,
 };
 pub use atproto::{sign_in, sign_out};
 pub use browser::open_in_browser;

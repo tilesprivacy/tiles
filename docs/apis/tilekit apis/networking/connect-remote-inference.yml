@@ -1,0 +1,29 @@
+info:
+  name: connect-remote-inference
+  type: http
+  seq: 6
+
+http:
+  method: POST
+  url: "{{tilekit_base_url}}/net/inference/connect"
+  body:
+    type: json
+    data: |-
+      {
+        "connect_param": "did:key:peer"
+      }
+  auth: inherit
+
+settings:
+  encodeUrl: true
+  timeout: 0
+  followRedirects: true
+  maxRedirects: 5
+  forwardAuthorizationHeader: false
+
+docs:
+  content: |-
+    Connect to a peer for remote inference. `connect_param` accepts a peer handle (DID or nickname) or a UCAN delegation token.
+
+    The response is a server-sent event stream. It emits `connected` after authorization, `error` on failure, and `DONE` when the session ends. Keep the request open while using remote inference.
+  type: text/markdown
