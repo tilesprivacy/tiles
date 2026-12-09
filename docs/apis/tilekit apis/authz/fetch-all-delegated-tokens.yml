@@ -5,7 +5,7 @@ info:
 
 http:
   method: GET
-  url: http://127.0.0.1:1728/v1/internal/token/list-all-delegations
+  url: "{{daemon_origin}}/v1/internal/token/list-all-delegations"
   body:
     type: json
     data: "{}"
