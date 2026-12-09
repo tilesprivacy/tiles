@@ -5,6 +5,7 @@ use std::{collections::HashMap, str::FromStr, sync::Arc, time::Duration};
 
 use anyhow::{Context, Result, anyhow};
 use axum::body::Bytes;
+use dialog_ucan::time::TimeRange;
 use futures_util::{StreamExt, TryStreamExt};
 use iroh::{
     Endpoint, EndpointAddr, EndpointId, NET_REPORT_TIMEOUT, PublicKey, Signature,
@@ -567,7 +568,7 @@ async fn handle_sync_events(
     }
 }
 
-async fn verify_invocation_token(auth_token: &str, msg: &NetworkMessage) -> Result<()> {
+async fn verify_invocation_token(auth_token: &str, msg: &NetworkMessage) -> Result<TimeRange> {
     let invocation = parse_invocation_token(auth_token)?;
     if invocation.issuer().as_str() != msg.from_did || invocation.audience().as_str() != msg.to_did
     {
