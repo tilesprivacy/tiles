@@ -4,6 +4,7 @@ use std::{future::Future, time::Duration};
 
 use anyhow::{Result, bail};
 use axum::response::sse::Event;
+use dialog_ucan::time::TimeRange;
 use futures_util::TryFutureExt;
 use iroh::{
     Endpoint, EndpointId, PublicKey,
@@ -21,6 +22,7 @@ use tokio::{
     },
     sync::{Mutex, mpsc::Sender},
     task::JoinSet,
+    time::sleep,
 };
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -28,10 +30,12 @@ use uuid::Uuid;
 use crate::{
     core::{
         account::{
-            authz::capability::{Capability, RemoteInferenceCaps, RemoteInferenceCapsCommand},
-            authz::token::{
-                Token, add_token, create_auth_invocation_token, parse_invocation_token,
-                verify_invocation_with_conn,
+            authz::{
+                capability::{Capability, RemoteInferenceCaps, RemoteInferenceCapsCommand},
+                token::{
+                    Token, add_token, create_auth_invocation_token, parse_invocation_token,
+                    verify_invocation,
+                },
             },
             get_did_from_public_key, get_public_key_from_did,
             local::get_current_user,
@@ -42,7 +46,10 @@ use crate::{
         atproto::event,
         net::{API_TIMEOUT, ConnectRemoteInferenceParams, get_did_from_device_handle},
     },
-    utils::config::{PY_PORT, REMOTE_BOUND_PORT},
+    utils::{
+        config::{PY_PORT, REMOTE_BOUND_PORT},
+        get_seconds_from_timerange,
+    },
 };
 
 pub const ALPN: &[u8] = b"remote-inference/v2";
@@ -50,7 +57,7 @@ pub const ALPN: &[u8] = b"remote-inference/v2";
 const MAX_REQUEST_LIMIT: usize = 1024;
 const AUTH_ACCEPTED: u8 = 1;
 const AUTH_REJECTED: u8 = 0;
-
+const INFERENCE_CONNECTION_TIME_EXPIRED: u8 = 2;
 #[derive(Debug)]
 pub struct RemoteInference {
     pub host_disconnect_token: Mutex<Option<CancellationToken>>,
@@ -105,8 +112,23 @@ impl ProtocolHandler for RemoteInference {
             }
             Ok(res) => res,
         };
-        res?;
-        // also depends on validation, close the connection
+        let time_range = res?;
+
+        // TODO: how to fix these error conversions
+        info!("timerange {:?}", time_range);
+        let timeout_sec = get_seconds_from_timerange(time_range).map_err(|err| {
+            log::error!("Failed to parse seconds {:?}", err);
+            ConnectionError::LocallyClosed
+        })?;
+
+        info!(
+            "Adding a timeout of {} for the remote inference connection",
+            timeout_sec
+        );
+
+        let timeout = sleep(Duration::from_secs(timeout_sec));
+        tokio::pin!(timeout);
+
         let mut workers = JoinSet::new();
 
         let host_disconnect_token =
@@ -116,9 +138,13 @@ impl ProtocolHandler for RemoteInference {
                 //TODO: Can change the error
                 return Err(Into::into(ConnectionError::LocallyClosed));
             };
-
         let result: Result<(), AcceptError> = loop {
             tokio::select! {
+                _ = &mut timeout => {
+                    info!("Connection timeout expiry, cancelling the connection");
+                    connection.close(INFERENCE_CONNECTION_TIME_EXPIRED.into(), b"Inference connection time expired");
+                    break Ok(());
+                }
                 _  = host_disconnect_token.cancelled() => {
                     break Ok(());
                 }
@@ -153,7 +179,7 @@ impl ProtocolHandler for RemoteInference {
 async fn authorize_connection(
     connection: Connection,
     peer_endpoint_id: &PublicKey,
-) -> Result<(), AcceptError> {
+) -> Result<TimeRange, AcceptError> {
     let (mut send, mut recv) = connection.accept_bi().await?;
     let request = recv
         .read_to_end(MAX_REQUEST_LIMIT)
@@ -165,18 +191,19 @@ async fn authorize_connection(
     println!("invocation token {:?}", token);
     // validate request
     match verify_invocation_token_for_consume(&token, peer_endpoint_id.to_owned()).await {
-        Ok(_) => {
+        Ok(res) => {
             let accepted_byte = [AUTH_ACCEPTED; 1];
             send.write_all(&accepted_byte)
                 .await
                 .map_err(|_err| ConnectionError::LocallyClosed)?;
 
             send.finish()?;
-            Ok(())
+            Ok(res)
         }
         Err(err) => {
-            log::error!("Authorization denied due to {:?}", err);
-            connection.close(AUTH_REJECTED.into(), b"authorization denied");
+            let err_str = format!("Authorization denied due to {err}");
+            log::error!("{}", err_str);
+            connection.close(AUTH_REJECTED.into(), err_str.as_bytes());
             Err(ConnectionError::LocallyClosed.into())
         }
     }
@@ -606,7 +633,10 @@ async fn get_invocation_token(
     .await
 }
 
-async fn verify_invocation_token_for_consume(auth_token: &str, peer_id: PublicKey) -> Result<()> {
+async fn verify_invocation_token_for_consume(
+    auth_token: &str,
+    peer_id: PublicKey,
+) -> Result<TimeRange> {
     let conn = get_db_conn(&DBTYPE::COMMON)?;
     verify_invocation_token_for_consume_with_conn(auth_token, peer_id, conn).await
 }
@@ -615,7 +645,7 @@ async fn verify_invocation_token_for_consume_with_conn(
     auth_token: &str,
     peer_id: PublicKey,
     conn: tokio_rusqlite::rusqlite::Connection,
-) -> Result<()> {
+) -> Result<TimeRange> {
     let invocation = parse_invocation_token(auth_token)?;
     if invocation.command().segments().join("/") != RemoteInferenceCapsCommand::Use.to_string() {
         bail!("Invocation command requested is not valid")
@@ -625,7 +655,7 @@ async fn verify_invocation_token_for_consume_with_conn(
     if invocation.issuer().as_str() != peer_did || invocation.subject().as_str() != user.user_id {
         bail!("Invocation issuer or subject is wrong");
     }
-    verify_invocation_with_conn(invocation, conn.into()).await
+    verify_invocation(invocation, conn.into()).await
 }
 
 async fn request_auth_to_host(connection: Connection, token_bytes: &[u8]) -> Result<()> {
@@ -806,7 +836,12 @@ mod tests {
         let err = verify_invocation_token_for_consume_with_conn(&token, peer, db)
             .await
             .unwrap_err();
-        assert!(err.to_string().contains("CommandEscalation"), "{err}");
+        assert!(
+            err.to_string().contains(
+                "Claimed command '/remote_inference/use' is not authorized by command '/sync/pull"
+            ),
+            "{err}"
+        );
 
         let (token, peer, db) = invocation_fixture(sync_pull(), sync_pull(), false, true).await?;
         let err = verify_invocation_token_for_consume_with_conn(&token, peer, db)

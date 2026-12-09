@@ -478,6 +478,7 @@ impl DaemonApi {
                     "aud_did": aud_did,
                     "capability": { "type": "all" },
                     "aud_nickname": Value::Null,
+                    "expiration_from_now_secs": 86400 * 365
                 }),
             )
             .send()
@@ -1572,7 +1573,8 @@ mod tests {
             .and(body_json(json!({
                 "aud_did": "did:key:peer",
                 "capability": { "type": "all" },
-                "aud_nickname": null
+                "aud_nickname": null,
+                "expiration_from_now_secs": 86400 * 365
             })))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({
                 "status": "success",

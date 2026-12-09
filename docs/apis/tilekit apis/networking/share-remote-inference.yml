@@ -10,7 +10,8 @@ http:
     type: json
     data: |-
       {
-        "handle": "did:key:peer"
+        "handle": "did:key:peer",
+        "expire_time_from_now": 3600
       }
   auth: inherit
 
@@ -25,5 +26,5 @@ docs:
   content: |-
     Share the local inference server with a peer. The network and inference server must be running. `handle` accepts a peer DID or linked nickname. The response's `message` contains the UCAN delegation token for that peer.
 
-    The optional `expire_time_from_now` field is currently ignored by the handler.
+    When `handle` is provided, `expire_time_from_now` is required and sets the delegation lifetime in seconds. It must be greater than zero.
   type: text/markdown

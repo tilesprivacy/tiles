@@ -5,6 +5,7 @@ use std::{collections::HashMap, str::FromStr, sync::Arc, time::Duration};
 
 use anyhow::{Context, Result, anyhow};
 use axum::body::Bytes;
+use dialog_ucan::time::TimeRange;
 use futures_util::{StreamExt, TryStreamExt};
 use iroh::{
     Endpoint, EndpointAddr, EndpointId, NET_REPORT_TIMEOUT, PublicKey, Signature,
@@ -31,10 +32,14 @@ use crate::{
     core::{
         account::{
             self,
-            authz::capability::Capability,
-            authz::token::{
-                Token, TokenType, add_token, create_auth_invocation_token, create_invocation_token,
-                create_token, fetch_delegated_tokens, parse_invocation_token, verify_invocation,
+            authz::{
+                TokenCreateRequest,
+                capability::Capability,
+                token::{
+                    POWERLINE_EXPIRATION_SECS, Token, TokenType, add_token,
+                    create_auth_invocation_token, create_invocation_token, create_token,
+                    fetch_delegated_tokens, parse_invocation_token, verify_invocation,
+                },
             },
             get_did_from_public_key, get_public_key_from_did, get_random_bytes,
             local::{User, get_app_secret_key, get_current_user},
@@ -563,7 +568,7 @@ async fn handle_sync_events(
     }
 }
 
-async fn verify_invocation_token(auth_token: &str, msg: &NetworkMessage) -> Result<()> {
+async fn verify_invocation_token(auth_token: &str, msg: &NetworkMessage) -> Result<TimeRange> {
     let invocation = parse_invocation_token(auth_token)?;
     if invocation.issuer().as_str() != msg.from_did || invocation.audience().as_str() != msg.to_did
     {
@@ -722,9 +727,12 @@ pub async fn initiate_device_linking(link_token: &str, gossip: Gossip) -> Result
     } else {
         // create a reverse delegated token
         create_token(
-            &delegation_token.did,
-            user.username.as_deref(),
-            Capability::All,
+            TokenCreateRequest {
+                aud_nickname: user.username.clone(),
+                capability: Capability::All,
+                aud_did: delegation_token.did.clone(),
+                expiration_from_now_secs: POWERLINE_EXPIRATION_SECS,
+            },
             async_conn.clone(),
         )
         .await?
