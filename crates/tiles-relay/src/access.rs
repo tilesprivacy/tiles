@@ -1,5 +1,5 @@
-use std::collections::HashMap;
 use std::collections::hash_map::Entry;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -27,7 +27,7 @@ struct DeniedBody {
 pub(crate) struct TilesAccess {
     pub(crate) client: reqwest::Client,
     pub(crate) url: Url,
-    pub(crate) connected: Mutex<HashMap<EndpointId, usize>>,
+    pub(crate) connected: Mutex<HashMap<EndpointId, HashSet<ConnectionId>>>,
 }
 
 impl TilesAccess {
@@ -35,7 +35,7 @@ impl TilesAccess {
         self.lock().keys().copied().collect()
     }
 
-    fn lock(&self) -> MutexGuard<'_, HashMap<EndpointId, usize>> {
+    fn lock(&self) -> MutexGuard<'_, HashMap<EndpointId, HashSet<ConnectionId>>> {
         self.connected
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -59,7 +59,10 @@ impl AccessControl for TilesAccess {
         let id = request.endpoint_id();
         let reason = match self.ask(id).await {
             Ok((status, body)) if status == StatusCode::OK && body == "true" => {
-                *self.lock().entry(id).or_default() += 1;
+                self.lock()
+                    .entry(id)
+                    .or_default()
+                    .insert(request.connection_id());
                 return Access::Allow;
             }
             Ok((status, body)) => match serde_json::from_str::<Denied>(&body) {
@@ -82,10 +85,10 @@ impl AccessControl for TilesAccess {
         }
     }
 
-    fn on_disconnect(&self, id: EndpointId, _: ConnectionId) {
+    fn on_disconnect(&self, id: EndpointId, connection: ConnectionId) {
         if let Entry::Occupied(mut entry) = self.lock().entry(id) {
-            *entry.get_mut() -= 1;
-            if *entry.get() == 0 {
+            entry.get_mut().remove(&connection);
+            if entry.get().is_empty() {
                 entry.remove();
             }
         }
