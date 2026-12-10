@@ -568,35 +568,20 @@ async fn verify_invocation_token(auth_token: &str, msg: &NetworkMessage) -> Resu
     verify_invocation(invocation).await
 }
 
-// TODO: A utils fn, shld be moved somewhere..
-
 /// Creats an Iroh endpoint. All the tiles communication references this endpoint
 pub async fn create_endpoint(user: &account::local::User) -> Result<Endpoint> {
     info!("Creating endpoint for {}", user.user_id);
-    // In release mode, we will build the endpoint using
-    // tiles keypair in keychain
     let usr_data = EndpointUserData::new(
         &user.user_id,
         user.username.as_ref().unwrap_or(&user.user_id),
     );
-    // TODO: only reason this check if there is to prevent the keychain
-    // popup in dev. Dev key doesnt hav to be in keychain. While creating
-    // the private key, store it in file rather than keychain.
-    let endpoint = if !cfg!(debug_assertions) {
-        let secret_key = get_app_secret_key(&user.user_id)?;
-        Endpoint::builder(presets::N0)
-            .user_data_for_address_lookup(UserData::try_from(usr_data.to_string())?)
-            .secret_key(secret_key)
-            .bind()
-            .await
-            .map_err(<BindError as Into<anyhow::Error>>::into)?
-    } else {
-        Endpoint::builder(presets::N0)
-            .user_data_for_address_lookup(UserData::try_from(usr_data.to_string())?)
-            .bind()
-            .await
-            .map_err(<BindError as Into<anyhow::Error>>::into)?
-    };
+    let secret_key = get_app_secret_key(&user.user_id)?;
+    let endpoint = Endpoint::builder(presets::N0)
+        .user_data_for_address_lookup(UserData::try_from(usr_data.to_string())?)
+        .secret_key(secret_key)
+        .bind()
+        .await
+        .map_err(<BindError as Into<anyhow::Error>>::into)?;
     if tokio::time::timeout(Duration::from_secs(API_TIMEOUT as u64), endpoint.online())
         .await
         .is_err()
@@ -616,12 +601,7 @@ pub async fn start_network(
     caller_resp_sender: tokio::sync::mpsc::Sender<NetworkApiEvent>,
     remote_inference: Arc<RemoteInference>,
 ) -> Result<()> {
-    let did = if cfg!(debug_assertions) {
-        let pub_key = endpoint.id();
-        &get_did_from_public_key(pub_key.as_bytes())?
-    } else {
-        &user.user_id
-    };
+    let did = &user.user_id;
 
     // sender/recv for cross process communication with the tiles-network
     let (main_network_sender, main_network_recv) = mpsc::channel::<NetworkApiEvent>(10);
@@ -662,13 +642,6 @@ pub async fn start_network(
             store.clone(),
         )))
         .await?;
-
-    // Since in dev, we create endpoints randomly, at the initiator side
-    // we can use the DID derived from this, instead of actual ones
-    // for the network to form correctly
-    if cfg!(debug_assertions) {
-        println!("Use this DID {} in dev for testing", did);
-    };
 
     let mut main_network_recv = main_network_recv;
 

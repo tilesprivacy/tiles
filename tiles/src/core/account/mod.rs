@@ -3,6 +3,9 @@ pub mod local;
 
 use std::str::FromStr;
 
+#[cfg(any(debug_assertions, test))]
+use std::{io::Write, path::Path};
+
 use anyhow::Result;
 use chacha20poly1305::aead::{OsRng, rand_core::RngCore};
 use dialog_credentials::{
@@ -13,6 +16,9 @@ use dialog_varsig::Principal;
 use iroh::SecretKey;
 use keyring_core::Entry;
 use log::info;
+
+#[cfg(all(debug_assertions, not(test)))]
+use crate::utils::config::{ConfigProvider, DefaultProvider};
 
 type Did = String;
 type Identity = Did;
@@ -44,22 +50,59 @@ fn ensure_keyring_store() -> Result<()> {
 }
 
 /// Creates an `Identity` for given application
-/// The keypair generated will be stored in OS secure storage
+/// The keypair generated will be stored in a file in development builds and
+/// in OS secure storage in release builds.
 ///
 /// # Arguments
 ///
 /// - `app`: The service for which Identity is made (for ex: tiles)
 pub async fn create_identity(app: &str) -> Result<Identity> {
+    #[cfg(all(debug_assertions, not(test)))]
+    let _ = app;
+
     let mut csprng = OsRng;
     let signing_key = SigningKey::generate(&mut csprng);
     let key_material = KeyExport::from(&signing_key.to_bytes());
 
     let signer = Ed25519Signer::import(key_material).await?;
     let did = signer.ed25519_did().did().to_string();
-    let entry = keyring_entry(app, &did)?;
     info!("secure did {}", &did);
-    entry.set_secret(&signing_key.to_keypair_bytes())?;
+
+    #[cfg(all(debug_assertions, not(test)))]
+    write_secret_to_fs(signing_key.to_keypair_bytes())?;
+
+    #[cfg(any(not(debug_assertions), test))]
+    keyring_entry(app, &did)?.set_secret(&signing_key.to_keypair_bytes())?;
+
     Ok(did)
+}
+
+#[cfg(all(debug_assertions, not(test)))]
+fn write_secret_to_fs(key_pair: [u8; 64]) -> Result<()> {
+    let data_dir = DefaultProvider.get_user_data_dir()?;
+    write_secret_to_dir(&data_dir, key_pair)
+}
+
+#[cfg(any(debug_assertions, test))]
+fn write_secret_to_dir(data_dir: &Path, key_pair: [u8; 64]) -> Result<()> {
+    std::fs::create_dir_all(data_dir)?;
+    let file_path = data_dir.join(".dev_secret_key");
+    let mut file = tempfile::NamedTempFile::new_in(data_dir)?;
+    file.write_all(&key_pair)?;
+    file.as_file().sync_all()?;
+    file.persist(file_path)?;
+    Ok(())
+}
+
+#[cfg(all(debug_assertions, not(test)))]
+fn read_secret_from_fs() -> Result<Vec<u8>> {
+    let data_dir = DefaultProvider.get_user_data_dir()?;
+    read_secret_from_dir(&data_dir)
+}
+
+#[cfg(any(debug_assertions, test))]
+fn read_secret_from_dir(data_dir: &Path) -> Result<Vec<u8>> {
+    Ok(std::fs::read(data_dir.join(".dev_secret_key"))?)
 }
 
 /// Returns the `SecretKey` (ed25519_dalek type, but Private Key)
@@ -69,14 +112,18 @@ pub async fn create_identity(app: &str) -> Result<Identity> {
 /// - `app`- The service for which Identity is made (for ex: tiles)
 /// - `did` - The `Identity` of the service
 pub fn get_secret_key(app: &str, did: &str) -> Result<SecretKey> {
+    let signing_key = get_signing_key(app, did)?;
+    Ok(SecretKey::from_bytes(&signing_key.to_bytes()))
+}
+
+fn read_signing_key_from_keyring(app: &str, did: &str) -> Result<SigningKey> {
     let entry = keyring_entry(app, did)?;
     let secret_pair = entry.get_secret()?;
     let bytes: [u8; 64] = secret_pair
         .as_slice()
         .try_into()
         .map_err(|_| anyhow::anyhow!("Invalid keypair length in keyring: expected 64 bytes"))?;
-    let signing_key = SigningKey::from_keypair_bytes(&bytes)?;
-    Ok(SecretKey::from_bytes(&signing_key.to_bytes()))
+    Ok(SigningKey::from_keypair_bytes(&bytes)?)
 }
 
 /// Returns the `SigningKey` (ed25519_dalek SigningKey)
@@ -87,14 +134,30 @@ pub fn get_secret_key(app: &str, did: &str) -> Result<SecretKey> {
 /// - `did` - The `Identity` of the service
 pub fn get_signing_key(app: &str, did: &str) -> Result<SigningKey> {
     info!("secure did {}", &did);
-    let entry = keyring_entry(app, did)?;
-    let secret_pair = entry.get_secret()?;
-    let bytes: [u8; 64] = secret_pair
-        .as_slice()
-        .try_into()
-        .map_err(|_| anyhow::anyhow!("Invalid keypair length in keyring: expected 64 bytes"))?;
 
-    let signing_key = SigningKey::from_keypair_bytes(&bytes)?;
+    #[cfg(all(debug_assertions, not(test)))]
+    {
+        match read_secret_from_fs() {
+            Ok(secret) => {
+                let bytes: [u8; 64] = secret.as_slice().try_into().map_err(|_| {
+                    anyhow::anyhow!("Invalid keypair length in development file: expected 64 bytes")
+                })?;
+                let signing_key = SigningKey::from_keypair_bytes(&bytes)?;
+                if get_did_from_public_key(&signing_key.verifying_key().to_bytes())? == did {
+                    return Ok(signing_key);
+                }
+            }
+            Err(err)
+                if err
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|err| err.kind() == std::io::ErrorKind::NotFound) => {}
+            Err(err) => return Err(err),
+        }
+    }
+
+    let signing_key = read_signing_key_from_keyring(app, did)?;
+    #[cfg(all(debug_assertions, not(test)))]
+    write_secret_to_fs(signing_key.to_keypair_bytes())?;
     Ok(signing_key)
 }
 pub fn create_and_save_passkey(app: &str, key: &str) -> Result<String> {
@@ -181,6 +244,30 @@ mod tests {
 
         assert!(get_secret_key("tiles_corrupt_test", "did:key:corrupt").is_err());
         assert!(get_signing_key("tiles_corrupt_test", "did:key:corrupt").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn test_write_secret_to_dir_preserves_binary_keypair() -> Result<()> {
+        let data_dir = tempfile::tempdir()?;
+        let secret_dir = data_dir.path().join("data");
+        let mut key_pair = [0xff; 64];
+        key_pair[62..].copy_from_slice(b"\r\n");
+
+        write_secret_to_dir(&secret_dir, key_pair)?;
+
+        assert_eq!(std::fs::read(secret_dir.join(".dev_secret_key"))?, key_pair);
+        Ok(())
+    }
+
+    #[test]
+    fn test_read_secret_from_dir_preserves_binary_keypair() -> Result<()> {
+        let data_dir = tempfile::tempdir()?;
+        let mut key_pair = [0xff; 64];
+        key_pair[62..].copy_from_slice(b"\r\n");
+        std::fs::write(data_dir.path().join(".dev_secret_key"), key_pair)?;
+
+        assert_eq!(read_secret_from_dir(data_dir.path())?, key_pair);
         Ok(())
     }
 }
