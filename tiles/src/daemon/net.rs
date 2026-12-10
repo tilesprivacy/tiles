@@ -614,17 +614,25 @@ pub(crate) async fn start_network_on_boot(state: Arc<AppState>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::account::create_identity;
     use crate::core::account::local::{create_dummy_user, tests::setup_db_conn_v2};
+    use crate::utils::config::get_app_name;
     use axum::{body::Body, http::Request};
     use http_body_util::BodyExt;
     use reqwest::StatusCode;
     use serde_json::json;
     use tower::ServiceExt;
 
+    async fn create_network_test_user(conn: &Connection) {
+        keyring_core::set_default_store(keyring_core::sample::Store::new().unwrap());
+        let did = create_identity(&get_app_name()).await.unwrap();
+        create_dummy_user(conn, Some(did));
+    }
+
     #[tokio::test]
     async fn test_starting_network() {
         let db_conn = setup_db_conn_v2();
-        let _user = create_dummy_user(&db_conn.common, Some("did:key:xyz".to_owned()));
+        create_network_test_user(&db_conn.common).await;
         let shared_state = Arc::new(AppState::for_tests());
         let res = do_start_network(shared_state.clone(), db_conn.common)
             .await
@@ -648,7 +656,7 @@ mod tests {
     #[tokio::test]
     async fn test_stopping_network() {
         let db_conn = setup_db_conn_v2();
-        let _user = create_dummy_user(&db_conn.common, Some("did:key:xyz".to_owned()));
+        create_network_test_user(&db_conn.common).await;
         let shared_state = Arc::new(AppState::for_tests());
         let res = do_start_network(shared_state.clone(), db_conn.common)
             .await
@@ -726,7 +734,7 @@ mod tests {
     #[tokio::test]
     async fn test_network_status_api() {
         let db_conn = setup_db_conn_v2();
-        let _user = create_dummy_user(&db_conn.common, Some("did:key:xyz".to_owned()));
+        create_network_test_user(&db_conn.common).await;
         let shared_state = Arc::new(AppState::for_tests());
         let res = do_start_network(shared_state.clone(), db_conn.common)
             .await
@@ -759,7 +767,7 @@ mod tests {
     #[tokio::test]
     async fn test_remote_inference_share_lifecycle() {
         let db_conn = setup_db_conn_v2();
-        create_dummy_user(&db_conn.common, Some("did:key:xyz".to_owned()));
+        create_network_test_user(&db_conn.common).await;
         let state = Arc::new(AppState::for_tests());
         do_start_network(state.clone(), db_conn.common)
             .await
