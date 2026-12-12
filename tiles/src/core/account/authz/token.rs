@@ -26,7 +26,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use cid::Cid;
 use dialog_credentials::{DidKeyResolver, Ed25519Signer, KeyExport};
 use dialog_ucan::{
-    Delegation, DelegationBuilder, Environment, Invocation, InvocationBuilder,
+    Delegation, DelegationBuilder, DelegationChain, Environment, Invocation, InvocationBuilder,
     UnverifiedRevocations, VerificationContext,
     future::Sendable,
     subject::Subject,
@@ -58,6 +58,9 @@ pub struct Token {
     pub updated_at: u64,
     pub aud_did: String,
     pub nickname: Option<String>,
+    // converts the bytes to base64 string for REST APIS
+    #[serde(default, with = "base64_option")]
+    pub delegation_chain: Option<Vec<u8>>,
 }
 impl Token {
     /// Returns a `Token`
@@ -85,6 +88,7 @@ impl Token {
             updated_at: get_unix_time_now(),
             aud_did: delegation.audience().to_string(),
             nickname: None,
+            delegation_chain: None,
         })
     }
 }
@@ -173,6 +177,7 @@ pub async fn create_token(
     log::info!("issuer did {}", issuer.ed25519_did());
 
     let token = generate_delegation_token(issuer, params, common_db_conn).await?;
+
     Ok(token)
 }
 
@@ -205,7 +210,7 @@ pub async fn add_token(
     let token = db_conn
         .call(move |conn| {
             let nick = nickname.as_deref();
-            save_token(conn, delegation, nick, token_type)
+            save_token(conn, delegation, nick, token_type, None)
         })
         .await
         .map_err(call_error)?;
@@ -247,10 +252,19 @@ async fn generate_delegation_token(
     } else {
         params.aud_nickname
     };
+    let delegation_chain =
+        DelegationChain::from_delegation_bytes(vec![delegation.encoded().to_vec()])?;
+
     let delegation_token = common_db_conn
         .call(move |conn| {
             let nick = nickname.as_deref();
-            save_token(conn, delegation, nick, token_type)
+            save_token(
+                conn,
+                delegation,
+                nick,
+                token_type,
+                Some(delegation_chain.to_bytes()?),
+            )
         })
         .await
         .map_err(call_error)?;
@@ -276,6 +290,7 @@ fn save_token<S: Signature>(
     delegation: Delegation<S>,
     nickname: Option<&str>,
     token_type: TokenType,
+    delegation_chain: Option<Vec<u8>>,
 ) -> Result<Token> {
     let issuer_did = delegation.issuer().did();
     let aud_did = delegation.audience().did();
@@ -299,7 +314,7 @@ fn save_token<S: Signature>(
 
     let resp = {
         let mut stmt = txn.prepare(
-        "insert into tokens(id, did, token, cid, created_at, updated_at, type, aud_did, nickname) values (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9) on conflict(did, aud_did) where type = 'linked' do update set token = ?3, updated_at = ?6, cid = ?4, nickname = ?9",
+        "insert into tokens(id, did, token, cid, created_at, updated_at, type, aud_did, nickname, delegation_chain) values (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10) on conflict(did, aud_did) where type = 'linked' do update set token = ?3, updated_at = ?6, cid = ?4, nickname = ?9",
     )?;
 
         let resp = match stmt.execute(params![
@@ -311,7 +326,8 @@ fn save_token<S: Signature>(
             get_unix_time_now() as f64,
             token_type,
             aud_did.as_str(),
-            nickname
+            nickname,
+            delegation_chain
         ]) {
             Ok(_res) => {
                 let token = fetch_token_by_cid(&token_cid, conn)?;
@@ -555,8 +571,7 @@ pub fn fetch_delegated_tokens(
 
 pub fn fetch_tokens(conn: &Connection, filter: TokenQueryOptions) -> Result<Vec<Token>> {
     let mut final_query: String = String::from("");
-    let base_query =
-        "SELECT id, did, token, cid, created_at, updated_at, type, aud_did, nickname FROM tokens";
+    let base_query = "SELECT id, did, token, cid, created_at, updated_at, type, aud_did, nickname, delegation_chain FROM tokens";
 
     final_query.push_str(base_query);
 
@@ -596,6 +611,7 @@ pub fn fetch_tokens(conn: &Connection, filter: TokenQueryOptions) -> Result<Vec<
             r#type: row.get(6)?,
             aud_did: row.get(7)?,
             nickname: row.get(8)?,
+            delegation_chain: row.get(9)?,
         })
     })?;
 
@@ -617,6 +633,42 @@ pub fn fetch_linked_tokens(conn: &Connection, issuer_did: &str) -> Result<Vec<To
             ..Default::default()
         },
     )
+}
+
+mod base64_option {
+    use dialog_ucan::Container;
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S>(value: &Option<Vec<u8>>, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        match value {
+            Some(bytes) => {
+                let encoded = Container::from_bytes(bytes)
+                    .and_then(|c| c.encode(dialog_ucan::Tag::Base64))
+                    .map_err(serde::ser::Error::custom)?;
+
+                let text = std::str::from_utf8(&encoded).map_err(serde::ser::Error::custom)?;
+
+                serializer.serialize_some(text)
+            }
+            None => serializer.serialize_none(),
+        }
+    }
+
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<Option<Vec<u8>>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        Option::<String>::deserialize(deserializer)?
+            .map(|s| {
+                Container::decode(s.as_bytes())
+                    .and_then(Container::into_bytes)
+                    .map_err(serde::de::Error::custom)
+            })
+            .transpose()
+    }
 }
 #[cfg(test)]
 mod tests {
@@ -712,7 +764,12 @@ mod tests {
 
         assert!(token.is_ok());
         let token = token.unwrap();
+        let token_ser = serde_json::to_value(&token).unwrap();
+        // println!("{:?}", token_ser);
+        let token_deser = serde_json::from_value::<Token>(token_ser);
+        // println!("\n Deserialize\n{:?}", token_deser);
         assert_eq!(token.nickname, None);
+
         assert_eq!(token.r#type, TokenType::Linked);
         let t_token = token.token.clone();
         let delegation_token_bytes = data_encoding::BASE64.decode(t_token.as_bytes()).unwrap();
@@ -949,7 +1006,7 @@ mod tests {
         let _user = create_dummy_user(&db_conn.common, None);
         let db_conn_async: tokio_rusqlite::Connection = db_conn.common.into();
         let resp = add_token(token, db_conn_async.clone(), None).await;
-
+        println!("{:?}", resp);
         assert!(resp.is_ok());
 
         let _users = db_conn_async

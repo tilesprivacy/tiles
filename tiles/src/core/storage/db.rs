@@ -120,6 +120,9 @@ const COMMON_MIGRATION_ARRAY: &[M] = &[
         CREATE UNIQUE INDEX user_name_unique_idx ON users(username);
         ",
     ),
+    M::up(
+        "ALTER TABLE tokens ADD COLUMN delegation_chain BLOB;"
+    ),
 ];
 
 const COMMON_MIGRATIONS: Migrations = Migrations::from_slice(COMMON_MIGRATION_ARRAY);

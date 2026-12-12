@@ -355,7 +355,7 @@ pub fn save_peer_account_db(db_conn: &Connection, user_id: &str, nickname: &str)
 
 pub fn fetch_token_by_cid(cid: &str, conn: &Connection) -> Result<Option<Token>> {
     let fetch_resp = conn.query_row(
-        "SELECT id, did, token, cid, created_at, updated_at, type, aud_did, nickname FROM tokens WHERE cid= ?1",
+        "SELECT id, did, token, cid, created_at, updated_at, type, aud_did, nickname, delegation_chain FROM tokens WHERE cid= ?1",
         [cid],
         |row| {
             Ok(Token {
@@ -368,6 +368,7 @@ pub fn fetch_token_by_cid(cid: &str, conn: &Connection) -> Result<Option<Token>>
                 r#type: row.get(6)?,
                 aud_did: row.get(7)?,
                 nickname: row.get(8)?,
+                delegation_chain: row.get(9)?,
             })
         },
     );
@@ -898,7 +899,8 @@ pub mod tests {
             updated_at INTEGER NOT NULL,
             type TEXT NOT NULL,
             aud_did TEXT,
-            nickname TEXT
+            nickname TEXT,
+            delegation_chain BLOB
         );",
             [],
         )
