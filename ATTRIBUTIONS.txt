@@ -18,3 +18,12 @@ License: Apache-2.0 license
 
 Description:
 Modules regarding mem-agent cli from mem-agent-mcp has been used as our starting point and for further references
+
+
+Project: iroh-relay
+Author: n0
+Source: https://github.com/n0-computer/iroh
+License: MIT OR Apache-2.0
+
+Description:
+The config loading and server setup in crates/tiles-relay/src/config.rs is adapted from iroh-relay v1.6.0 src/main.rs
