@@ -40,6 +40,8 @@ pub(crate) async fn run(
     let mut failures = 0;
     loop {
         ticker.tick().await;
+        access.limiter.retain_recent();
+        access.limiter.shrink_to_fit();
         let connected = access.connected();
         let mut revoked = 0;
         let mut complete = true;

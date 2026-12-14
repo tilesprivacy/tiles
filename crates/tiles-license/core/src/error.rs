@@ -22,6 +22,9 @@ pub enum ErrorCode {
     ActivationNotFound,
     AlreadyActivated,
     ActivationInProgress,
+    TokenMissing,
+    InvalidToken,
+    TokenExpired,
 }
 
 impl ErrorCode {
@@ -47,6 +50,9 @@ impl ErrorCode {
             Self::ActivationNotFound => "activation_not_found",
             Self::AlreadyActivated => "already_activated",
             Self::ActivationInProgress => "activation_in_progress",
+            Self::TokenMissing => "token_missing",
+            Self::InvalidToken => "invalid_token",
+            Self::TokenExpired => "token_expired",
         }
     }
 
@@ -57,7 +63,10 @@ impl ErrorCode {
             | Self::SignatureExpired
             | Self::InvalidWebhookSignature
             | Self::RelayUnauthorized
-            | Self::NonceReplayed => StatusCode::UNAUTHORIZED,
+            | Self::NonceReplayed
+            | Self::TokenMissing
+            | Self::InvalidToken
+            | Self::TokenExpired => StatusCode::UNAUTHORIZED,
             Self::LicenseRevoked | Self::ActivationLimitReached => StatusCode::FORBIDDEN,
             Self::DeviceNotActivated
             | Self::NotFound

@@ -1,4 +1,5 @@
 mod access;
+mod keys;
 mod sweep;
 
 use std::io::IsTerminal;
@@ -7,6 +8,7 @@ use std::path::PathBuf;
 use std::str::FromStr;
 use std::sync::{Arc, Mutex};
 
+use governor::{Quota, RateLimiter};
 use iroh_base::RelayUrl;
 use iroh_relay::http::ProtocolVersion;
 use iroh_relay::server::{self as relay, AcmeConfig, CertConfig, QuicConfig, Server};
@@ -14,8 +16,10 @@ use n0_error::{Result, StdResultExt, bail_any, ensure_any};
 use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderValue};
 use tracing_subscriber::prelude::*;
 use tracing_subscriber::{EnvFilter, fmt};
+use url::Url;
 
-use crate::access::TilesAccess;
+use crate::access::{CHECKS_PER_MINUTE, TilesAccess};
+use crate::keys::Keys;
 
 fn var(name: &str) -> Result<String> {
     std::env::var(name).std_context(name)
@@ -52,9 +56,23 @@ async fn main() -> Result<()> {
         .default_headers(HeaderMap::from_iter([(AUTHORIZATION, auth)]))
         .build()
         .std_context("http client")?;
+    let url: Url = parse("TILES_RELAY_ACCESS_URL")?;
+    let keys_url = url
+        .join("/.well-known/tiles-licensing-keys.json")
+        .std_context("key set url")?;
     let access = Arc::new(TilesAccess {
         client: client.clone(),
-        url: parse("TILES_RELAY_ACCESS_URL")?,
+        issuer: url.origin().ascii_serialization(),
+        url,
+        keys: Keys::load(
+            reqwest::Client::builder()
+                .use_rustls_tls()
+                .build()
+                .std_context("key set client")?,
+            keys_url,
+        )
+        .await?,
+        limiter: RateLimiter::keyed(Quota::per_minute(CHECKS_PER_MINUTE)),
         connected: Mutex::default(),
     });
 
