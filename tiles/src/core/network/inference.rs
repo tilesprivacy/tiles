@@ -28,12 +28,13 @@ use uuid::Uuid;
 use crate::{
     core::{
         account::{
-            get_did_from_public_key, get_public_key_from_did,
-            local::{
-                RemoteInferenceCaps, RemoteInferenceCapsCommand, Token, add_token,
-                create_auth_invocation_token, get_current_user, parse_invocation_token,
+            authz::capability::{Capability, RemoteInferenceCaps, RemoteInferenceCapsCommand},
+            authz::token::{
+                Token, add_token, create_auth_invocation_token, parse_invocation_token,
                 verify_invocation_with_conn,
             },
+            get_did_from_public_key, get_public_key_from_did,
+            local::get_current_user,
         },
         storage::db::{DBTYPE, call_error, get_async_db_conn, get_db_conn},
     },
@@ -603,7 +604,7 @@ async fn get_invocation_token(
     create_auth_invocation_token(
         sub_did,
         db_conn,
-        crate::core::account::local::Capability::RemoteInference(RemoteInferenceCaps {
+        Capability::RemoteInference(RemoteInferenceCaps {
             command: RemoteInferenceCapsCommand::Use,
         }),
     )
