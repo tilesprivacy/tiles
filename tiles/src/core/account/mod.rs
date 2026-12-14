@@ -1,6 +1,6 @@
 pub mod atproto;
+pub mod authz;
 pub mod local;
-
 use std::str::FromStr;
 
 use anyhow::Result;

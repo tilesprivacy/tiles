@@ -30,12 +30,14 @@ use uuid::Uuid;
 use crate::{
     core::{
         account::{
-            self, get_did_from_public_key, get_public_key_from_did, get_random_bytes,
-            local::{
-                Capability, Token, TokenType, User, add_token, create_auth_invocation_token,
-                create_invocation_token, create_token, fetch_delegated_tokens, get_app_secret_key,
-                get_current_user, parse_invocation_token, verify_invocation,
+            self,
+            authz::capability::Capability,
+            authz::token::{
+                Token, TokenType, add_token, create_auth_invocation_token, create_invocation_token,
+                create_token, fetch_delegated_tokens, parse_invocation_token, verify_invocation,
             },
+            get_did_from_public_key, get_public_key_from_did, get_random_bytes,
+            local::{User, get_app_secret_key, get_current_user},
         },
         chats::{SyncOp, create_db_channel, get_last_row_counter},
         network::{self, inference::RemoteInference, ticket::EndpointUserData},

@@ -9,10 +9,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     core::{
-        account::local::{
-            self, Capability, SameDidDelegation, TokenQueryOptions, TokenType, UserQueryOptions,
-            fetch_tokens, fetch_users, get_current_user, update_user,
-        },
+        account::authz::capability::Capability,
+        account::authz::token::{SameDidDelegation, TokenQueryOptions, TokenType, fetch_tokens},
+        account::local::{self, UserQueryOptions, fetch_users, get_current_user, update_user},
         storage::db::get_db_conn,
     },
     daemon::{ApiJson, ApiResponse, AppError, AppState, SimpleResponse},
@@ -71,7 +70,7 @@ pub fn authz_router() -> Router<Arc<AppState>> {
 pub async fn create_token(
     ApiJson(create_token_req): ApiJson<TokenCreateRequest>,
 ) -> Result<impl IntoResponse, AppError> {
-    let token = crate::core::account::local::create_token(
+    let token = crate::core::account::authz::token::create_token(
         &create_token_req.aud_did,
         create_token_req.aud_nickname.as_deref(),
         create_token_req.capability,
@@ -94,7 +93,7 @@ pub async fn add_token(
 ) -> Result<impl IntoResponse, AppError> {
     let common_db_conn = get_db_conn(&crate::core::storage::db::DBTYPE::COMMON)
         .map_err(|e| AppError::InternalServerError(e.to_string()))?;
-    let token = crate::core::account::local::add_token(
+    let token = crate::core::account::authz::token::add_token(
         &add_token_req.delegated_token,
         &common_db_conn,
         add_token_req.issuer_nickname.as_deref(),
