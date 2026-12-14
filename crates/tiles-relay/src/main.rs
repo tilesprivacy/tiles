@@ -39,7 +39,7 @@ async fn main() -> Result<()> {
         )
         .with(EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")))
         .init();
-    rustls::crypto::ring::default_provider()
+    Arc::unwrap_or_clone(iroh_relay::tls::default_provider())
         .install_default()
         .expect("failed to set default crypto provider");
 
