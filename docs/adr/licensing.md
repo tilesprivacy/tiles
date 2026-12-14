@@ -55,13 +55,17 @@ Polar is the source of truth. D1 is a cache of it, kept fresh by webhooks, and `
 
 ### Tokens
 
-`activate` and `refresh` return a PASETO `v4.public` token (Ed25519 signed, 24h TTL). The client refreshes after 12h. Anything holding the published public key can verify a token offline, so future hosted services don't need to call the API.
+`activate` and `refresh` return a PASETO `v4.public` token (Ed25519 signed, 24h TTL). The client refreshes after 12h. Anything holding the published public key can verify a token offline. Relays use this to turn away unlicensed connects, and future hosted services can do the same.
 
 ### Relays
 
-`tiles-relay` is the `iroh-relay` library plus about 250 lines:
+`tiles-relay` is the `iroh-relay` library plus about 400 lines. Every connect goes through two passes:
 
-- on every connect it asks `relay/access` whether the device has Plus (5s timeout), and passes the worker's deny reason (`license_revoked`, `device_not_activated`, `relay_unavailable`) back to the client
+1. the client sends its license token as the relay auth token. The relay verifies it locally against the worker's published keys: signature, `sub` matches the handshake's endpoint key, not expired, has `plus:relay`. A missing or bad token is denied right there (`token_missing`, `invalid_token`, `token_expired`) without calling the worker
+2. a device with a valid token gets at most 6 checks a minute (`rate_limited` past that), then the relay asks `relay/access` for the live answer (5s timeout) and passes the worker's deny reason (`license_revoked`, `device_not_activated`, `relay_unavailable`) back to the client
+
+After that:
+
 - every 10 minutes it sends the list of connected devices to `relay/access/batch` and drops the ones that come back revoked
 - if the worker is unreachable for 3 sweeps in a row (30 min), it drops everyone
 
@@ -73,6 +77,7 @@ The relay authenticates to the worker with a shared bearer token, and the worker
 - **Cloudflare Workers + D1:** no servers to run for the API, cheap at our scale, Rust compiled to wasm so `core` is shared with the client.
 - **Own did:key and RFC 9421 code:** the existing crates pull in x25519, p256 and other crypto we don't use, which bloats the wasm bundle and slows cold starts. Both formats are small with `sfv` doing the parsing.
 - **Stock iroh relay wasn't enough:** it only checks access at connect time, so a device whose license lapses stays connected until it reconnects. Its access check also has no timeout (a hung check hangs the client) and sends no reason on deny.
+- **Token before worker on relays:** endpoint keys are free to generate, so checking every connect with the worker lets anyone run up our Cloudflare bill. Per IP limits don't work either: relay users are mostly behind NAT or CGNAT, and one attacker would lock out everyone sharing their IP. A token can only come from a real activation (5 devices per key), so floods cost nothing and the per device limit only ever hits the paying account that abuses it.
 - **Polling instead of push for revocation:** the relay already knows who is connected and the worker already knows who has Plus, so a 10 minute sweep needs no extra state. Push can come later.
 
 ## Consequences
@@ -80,6 +85,8 @@ The relay authenticates to the worker with a shared bearer token, and the worker
 - Revocation on relays takes up to 10 minutes.
 - A worker outage blocks new relay connections right away and drops existing ones after 30 minutes.
 - Re-buying after a subscription fully ends gets a new Polar key. The worker moves the customer's devices onto it automatically so they don't re-enter the key everywhere.
+- Clients have to send their license token to the relay and swap in the new one after each refresh. A client with an expired token refreshes before it can use the relay.
+- A relay fetches the worker's public keys at startup and won't start without them.
 - Adding a relay means updating the worker's relay IP allowlist and redeploying it.
 - We own a small relay binary that tracks `iroh-relay` releases.
 
