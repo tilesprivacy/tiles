@@ -1,6 +1,6 @@
 pub mod atproto;
+pub mod authz;
 pub mod local;
-
 use std::str::FromStr;
 
 #[cfg(any(debug_assertions, test))]
