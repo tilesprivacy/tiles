@@ -79,15 +79,15 @@ pub async fn create_identity(app: &str) -> Result<Identity> {
 
 #[cfg(all(debug_assertions, not(test)))]
 fn write_secret_to_fs(key_pair: [u8; 64]) -> Result<()> {
-    let data_dir = DefaultProvider.get_user_data_dir()?;
-    write_secret_to_dir(&data_dir, key_pair)
+    let config_dir = DefaultProvider.get_config_dir()?;
+    write_secret_to_dir(&config_dir, key_pair)
 }
 
 #[cfg(any(debug_assertions, test))]
-fn write_secret_to_dir(data_dir: &Path, key_pair: [u8; 64]) -> Result<()> {
-    std::fs::create_dir_all(data_dir)?;
-    let file_path = data_dir.join(".dev_secret_key");
-    let mut file = tempfile::NamedTempFile::new_in(data_dir)?;
+fn write_secret_to_dir(config_dir: &Path, key_pair: [u8; 64]) -> Result<()> {
+    std::fs::create_dir_all(config_dir)?;
+    let file_path = config_dir.join(".dev_secret_key");
+    let mut file = tempfile::NamedTempFile::new_in(config_dir)?;
     file.write_all(&key_pair)?;
     file.as_file().sync_all()?;
     file.persist(file_path)?;
@@ -96,13 +96,13 @@ fn write_secret_to_dir(data_dir: &Path, key_pair: [u8; 64]) -> Result<()> {
 
 #[cfg(all(debug_assertions, not(test)))]
 fn read_secret_from_fs() -> Result<Vec<u8>> {
-    let data_dir = DefaultProvider.get_user_data_dir()?;
-    read_secret_from_dir(&data_dir)
+    let config_dir = DefaultProvider.get_config_dir()?;
+    read_secret_from_dir(&config_dir)
 }
 
 #[cfg(any(debug_assertions, test))]
-fn read_secret_from_dir(data_dir: &Path) -> Result<Vec<u8>> {
-    Ok(std::fs::read(data_dir.join(".dev_secret_key"))?)
+fn read_secret_from_dir(config_dir: &Path) -> Result<Vec<u8>> {
+    Ok(std::fs::read(config_dir.join(".dev_secret_key"))?)
 }
 
 /// Returns the `SecretKey` (ed25519_dalek type, but Private Key)
@@ -157,7 +157,9 @@ pub fn get_signing_key(app: &str, did: &str) -> Result<SigningKey> {
 
     let signing_key = read_signing_key_from_keyring(app, did)?;
     #[cfg(all(debug_assertions, not(test)))]
-    write_secret_to_fs(signing_key.to_keypair_bytes())?;
+    if let Err(err) = write_secret_to_fs(signing_key.to_keypair_bytes()) {
+        log::warn!("Failed to migrate signing key to development file: {err}");
+    }
     Ok(signing_key)
 }
 pub fn create_and_save_passkey(app: &str, key: &str) -> Result<String> {
@@ -249,25 +251,25 @@ mod tests {
 
     #[test]
     fn test_write_secret_to_dir_preserves_binary_keypair() -> Result<()> {
-        let data_dir = tempfile::tempdir()?;
-        let secret_dir = data_dir.path().join("data");
+        let config_root = tempfile::tempdir()?;
+        let config_dir = config_root.path().join("tiles");
         let mut key_pair = [0xff; 64];
         key_pair[62..].copy_from_slice(b"\r\n");
 
-        write_secret_to_dir(&secret_dir, key_pair)?;
+        write_secret_to_dir(&config_dir, key_pair)?;
 
-        assert_eq!(std::fs::read(secret_dir.join(".dev_secret_key"))?, key_pair);
+        assert_eq!(std::fs::read(config_dir.join(".dev_secret_key"))?, key_pair);
         Ok(())
     }
 
     #[test]
     fn test_read_secret_from_dir_preserves_binary_keypair() -> Result<()> {
-        let data_dir = tempfile::tempdir()?;
+        let config_dir = tempfile::tempdir()?;
         let mut key_pair = [0xff; 64];
         key_pair[62..].copy_from_slice(b"\r\n");
-        std::fs::write(data_dir.path().join(".dev_secret_key"), key_pair)?;
+        std::fs::write(config_dir.path().join(".dev_secret_key"), key_pair)?;
 
-        assert_eq!(read_secret_from_dir(data_dir.path())?, key_pair);
+        assert_eq!(read_secret_from_dir(config_dir.path())?, key_pair);
         Ok(())
     }
 }
