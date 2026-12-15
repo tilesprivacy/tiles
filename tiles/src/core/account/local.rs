@@ -911,6 +911,8 @@ pub mod tests {
             [],
         )
         .unwrap();
+        conn.execute("CREATE UNIQUE INDEX tokens_cid_unique ON tokens(cid);", [])
+            .unwrap();
         conn.execute(
             "CREATE UNIQUE INDEX user_id_unique_idx ON users(user_id);",
             [],

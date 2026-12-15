@@ -1,0 +1,24 @@
+info:
+  name: inspect-token
+  type: http
+  seq: 7
+
+http:
+  method: POST
+  url: "{{tilekit_base_url}}/authz/inspect-token"
+  # Paste the delegation_chain value from a create-token response.
+  # Response data is an array of delegations in root-to-leaf order.
+  body:
+    type: json
+    data: |-
+      {
+        "delegated_token": "<delegation_chain>"
+      }
+  auth: inherit
+
+settings:
+  encodeUrl: true
+  timeout: 0
+  followRedirects: true
+  maxRedirects: 5
+  forwardAuthorizationHeader: false

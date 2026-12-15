@@ -120,7 +120,7 @@ pub(crate) struct PeerDevice {
 
 #[derive(Deserialize)]
 struct CreatedToken {
-    token: String,
+    delegation_chain: String,
 }
 
 #[derive(Deserialize)]
@@ -485,7 +485,7 @@ impl DaemonApi {
             .await
             .context("Could not reach the Tiles daemon")?;
         let created: CreatedToken = response_data(res).await?;
-        Ok(created.token)
+        Ok(created.delegation_chain)
     }
 
     pub(crate) async fn add_link_token(

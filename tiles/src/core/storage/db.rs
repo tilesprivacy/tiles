@@ -7,6 +7,7 @@ use std::{
     env, fs,
     io::{ErrorKind, Write},
     path::{Path, PathBuf},
+    sync::LazyLock,
 };
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
@@ -14,10 +15,13 @@ use log::info;
 use tokio_rusqlite::rusqlite::Connection;
 
 use crate::{
-    core::account::{create_and_save_passkey, get_passkey, get_random_bytes_32},
+    core::account::{
+        authz::token::backfill_legacy_tokens_in_tx, create_and_save_passkey, get_passkey,
+        get_random_bytes_32,
+    },
     utils::config::{ConfigProvider, DefaultProvider, get_app_name},
 };
-use rusqlite_migration::{M, Migrations};
+use rusqlite_migration::{HookError, M, Migrations};
 
 #[derive(Debug)]
 pub enum DBTYPE {
@@ -45,7 +49,7 @@ impl DbconnAsync {
 }
 // DEFINE MIGRATIONS
 
-const COMMON_MIGRATION_ARRAY: &[M] = &[
+const COMMON_MIGRATIONS_BEFORE_CID: &[M] = &[
     M::up(
         "CREATE TABLE IF NOT EXISTS users (
             id TEXT PRIMARY KEY,
@@ -125,7 +129,39 @@ const COMMON_MIGRATION_ARRAY: &[M] = &[
     ),
 ];
 
-const COMMON_MIGRATIONS: Migrations = Migrations::from_slice(COMMON_MIGRATION_ARRAY);
+static COMMON_MIGRATIONS: LazyLock<Migrations<'static>> = LazyLock::new(|| {
+    let mut migrations = COMMON_MIGRATIONS_BEFORE_CID.to_vec();
+    // This migration may already be recorded on existing databases. Keep it
+    // non-unique so databases with duplicate CIDs can reach the repair hook.
+    migrations.push(M::up(
+        "CREATE INDEX IF NOT EXISTS tokens_cid_unique ON tokens(cid);",
+    ));
+    migrations.push(M::up_with_hook(
+        "DROP INDEX IF EXISTS tokens_cid_unique;",
+        |tx: &tokio_rusqlite::rusqlite::Transaction<'_>| {
+            backfill_legacy_tokens_in_tx(tx).map_err(|e| HookError::Hook(e.to_string()))?;
+            let duplicates_removed = tx.execute(
+                "DELETE FROM tokens WHERE id IN (
+                    SELECT id FROM (
+                        SELECT id, ROW_NUMBER() OVER (
+                            PARTITION BY cid
+                            ORDER BY (nickname IS NOT NULL) DESC, updated_at DESC, id DESC
+                        ) AS row_number FROM tokens
+                    ) WHERE row_number > 1
+                )",
+                [],
+            )?;
+            tx.execute("CREATE UNIQUE INDEX tokens_cid_unique ON tokens(cid)", [])?;
+            if duplicates_removed > 0 {
+                log::warn!(
+                    "Removed {duplicates_removed} duplicate token rows during CID migration"
+                );
+            }
+            Ok(())
+        },
+    ));
+    Migrations::new(migrations)
+});
 
 const CHATS_MIGRATION_ARRAY: &[M] = &[
     M::up(
@@ -310,6 +346,58 @@ mod tests {
     fn migrations_test() {
         assert!(COMMON_MIGRATIONS.validate().is_ok());
         assert!(CHATS_MIGRATIONS.validate().is_ok());
+    }
+
+    #[test]
+    fn cid_migration_deduplicates_existing_tokens() -> Result<()> {
+        let mut common = Connection::open_in_memory()?;
+        let mut chat = Connection::open_in_memory()?;
+        COMMON_MIGRATIONS.to_version(&mut common, COMMON_MIGRATIONS_BEFORE_CID.len())?;
+        common.execute_batch(
+            "INSERT INTO tokens (id, did, token, cid, created_at, updated_at, type, aud_did, nickname, delegation_chain)
+             VALUES ('older', 'did:key:issuer', 'token', 'bafyduplicate', 1, 1, 'peer', 'did:key:audience', NULL, X'00');
+             INSERT INTO tokens (id, did, token, cid, created_at, updated_at, type, aud_did, nickname, delegation_chain)
+             VALUES ('newer', 'did:key:issuer', 'token', 'bafyduplicate', 2, 2, 'peer', 'did:key:audience', 'peer', X'00');",
+        )?;
+        let cid = cid::Cid::new_v1(0x71, cid::multihash::Multihash::<64>::wrap(0x12, &[7; 32])?);
+        let alternate_cid = cid.to_string_of_base(cid::multibase::Base::Base64)?;
+        common.execute(
+            "INSERT INTO tokens (id, did, token, cid, created_at, updated_at, type, delegation_chain)
+             VALUES ('alternate', 'did:key:issuer', 'token', ?1, 1, 1, 'peer', X'00')",
+            [alternate_cid],
+        )?;
+        common.execute(
+            "INSERT INTO tokens (id, did, token, cid, created_at, updated_at, type, delegation_chain)
+             VALUES ('canonical', 'did:key:issuer', 'token', ?1, 2, 2, 'peer', X'00')",
+            [cid.to_string()],
+        )?;
+
+        apply_migrations(&mut common, &mut chat)?;
+
+        let kept_id: String = common.query_row(
+            "SELECT id FROM tokens WHERE cid = 'bafyduplicate'",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(kept_id, "newer");
+        let count: i64 = common.query_row("SELECT COUNT(*) FROM tokens", [], |row| row.get(0))?;
+        assert_eq!(count, 2);
+        let canonical_id: String = common.query_row(
+            "SELECT id FROM tokens WHERE cid = ?1",
+            [cid.to_string()],
+            |row| row.get(0),
+        )?;
+        assert_eq!(canonical_id, "canonical");
+        assert!(
+            common
+                .execute(
+                    "INSERT INTO tokens (id, did, token, cid, created_at, updated_at, type)
+             VALUES ('third', 'did:key:issuer', 'token', 'bafyduplicate', 3, 3, 'peer')",
+                    [],
+                )
+                .is_err()
+        );
+        Ok(())
     }
 
     #[test]

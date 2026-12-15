@@ -524,7 +524,9 @@ async fn create_share_token(share_params: ShareRemoteInferenceParams) -> Result<
         )
         .await
         .map_err(|err| AppError::CannotProcess(err.to_string()))?;
-        Ok(token.token)
+        Ok(token
+            .encode_delegation_chain()
+            .map_err(|err| AppError::CannotProcess(err.to_string()))?)
     } else {
         Ok("".to_owned())
     }
