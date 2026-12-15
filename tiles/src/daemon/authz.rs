@@ -3,30 +3,28 @@
 use std::sync::Arc;
 
 use anyhow::Result;
-use axum::{Router, extract::State, response::IntoResponse, routing::post};
+use axum::{
+    Router,
+    extract::State,
+    response::IntoResponse,
+    routing::{get, post},
+};
 use axum_macros::debug_handler;
 use serde::{Deserialize, Serialize};
 
 use crate::{
     core::{
-        account::authz::capability::Capability,
-        account::authz::token::{SameDidDelegation, TokenQueryOptions, TokenType, fetch_tokens},
-        account::local::{self, UserQueryOptions, fetch_users, get_current_user, update_user},
+        account::{
+            authz::{
+                TokenCreateRequest,
+                token::{SameDidDelegation, TokenQueryOptions, TokenType, fetch_tokens},
+            },
+            local::{self, UserQueryOptions, fetch_users, get_current_user, update_user},
+        },
         storage::db::get_db_conn,
     },
     daemon::{ApiJson, ApiResponse, AppError, AppState, SimpleResponse},
 };
-
-/// Request format for `/create-token`
-/// - aud_did: receiver DID,
-/// - capability: Define the capability the token should be authorized for.
-/// - aud_nickname (Optional): Nickname, which can be used to identify the peer who you want to delegate the token, easily
-#[derive(Deserialize, Serialize)]
-pub struct TokenCreateRequest {
-    aud_did: String,
-    capability: Capability,
-    aud_nickname: Option<String>,
-}
 
 /// Request format for `/add-token`
 /// - delegated_token: The delegated token string,
@@ -64,6 +62,10 @@ pub fn authz_router() -> Router<Arc<AppState>> {
         )
         .route("/v1/tilekit/peers/revoke", post(revoke_peer))
         .route("/v1/tilekit/peers/update-peer", post(update_peer))
+        .route(
+            "/v1/internal/token/list-all-delegations",
+            get(fetch_all_delegated_tokens),
+        )
 }
 
 #[debug_handler]
@@ -75,20 +77,15 @@ pub async fn create_token(
         let db = state.async_db_conn.read().await;
         db.common.clone()
     };
-    let token = crate::core::account::authz::token::create_token(
-        &create_token_req.aud_did,
-        create_token_req.aud_nickname.as_deref(),
-        create_token_req.capability,
-        common_conn,
-    )
-    .await
-    .map_err(|e| {
-        if e.downcast_ref::<SameDidDelegation>().is_some() {
-            AppError::BadRequest("Audience DID cannot be same as user DID".to_string())
-        } else {
-            AppError::CannotProcess(e.to_string())
-        }
-    })?;
+    let token = crate::core::account::authz::token::create_token(create_token_req, common_conn)
+        .await
+        .map_err(|e| {
+            if e.downcast_ref::<SameDidDelegation>().is_some() {
+                AppError::BadRequest("Audience DID cannot be same as user DID".to_string())
+            } else {
+                AppError::CannotProcess(e.to_string())
+            }
+        })?;
 
     Ok(ApiResponse::success(token))
 }
@@ -166,6 +163,30 @@ pub async fn fetch_linked_devices() -> Result<impl IntoResponse, AppError> {
 }
 
 #[debug_handler]
+pub async fn fetch_all_delegated_tokens() -> Result<impl IntoResponse, AppError> {
+    let common_db_conn = get_db_conn(&crate::core::storage::db::DBTYPE::COMMON)
+        .map_err(|e| AppError::InternalServerError(e.to_string()))?;
+
+    let user = get_current_user(&common_db_conn).map_err(|e| AppError::NotFound(e.to_string()))?;
+
+    // fetch the auth tokens delegated to this device and which are linked.
+    let tokens = fetch_tokens(
+        &common_db_conn,
+        TokenQueryOptions {
+            issuer_did: Some(user.user_id.clone()),
+            ..Default::default()
+        },
+    )
+    .map_err(|e| AppError::CannotProcess(e.to_string()))?;
+
+    if tokens.is_empty() {
+        return Ok(ApiResponse::success(vec![]));
+    }
+
+    Ok(ApiResponse::success(tokens))
+}
+
+#[debug_handler]
 pub async fn revoke_peer(
     ApiJson(revoke_params): ApiJson<RevokeParams>,
 ) -> Result<impl IntoResponse, AppError> {
@@ -178,7 +199,7 @@ pub async fn revoke_peer(
             "Peer to be revoked can be same as this device".to_string(),
         ));
     }
-    local::revoke_peer(&revoke_params.peer_did, &user, &common_db_conn)
+    local::revoke_peer(&revoke_params.peer_did, &common_db_conn)
         .map_err(|e| AppError::CannotProcess(e.to_string()))?;
 
     Ok(ApiResponse::success(SimpleResponse {

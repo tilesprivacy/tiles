@@ -17,10 +17,7 @@ use uuid::Uuid;
 
 use crate::{
     core::{
-        account::{
-            authz::token::{Token, fetch_linked_tokens},
-            create_identity, get_secret_key,
-        },
+        account::{authz::token::Token, create_identity, get_secret_key},
         storage::db::Dbconn,
     },
     daemon::authz::UpdatePeerParams,
@@ -381,39 +378,17 @@ pub fn fetch_token_by_cid(cid: &str, conn: &Connection) -> Result<Option<Token>>
     }
 }
 
-/// Revokes the peer by deleting the related delegations and the peer itself
-pub fn revoke_peer(peer_did: &str, user: &User, conn: &Connection) -> Result<()> {
+/// Revokes the peer by deleting all the tokens related to it
+pub fn revoke_peer(peer_did: &str, conn: &Connection) -> Result<()> {
     let txn = conn.unchecked_transaction()?;
-    let tokens = fetch_linked_tokens(&txn, &user.user_id)?;
 
-    let link_token = tokens.iter().find(|t| t.aud_did == peer_did);
-
-    if let Some(token) = link_token {
-        if let Err(err) = delete_token_by_cid(&txn, &token.cid) {
-            return Err(anyhow!(
-                "Failed to delete the delegation token from peer due to {:?}",
-                err
-            ));
-        }
-    } else {
-        return Err(anyhow!("Delegation token from the peer not found"));
+    if let Err(err) = delete_tokens_by_peer(&txn, peer_did) {
+        return Err(anyhow!(
+            "Failed to delete the tokens from peer due to {:?}",
+            err
+        ));
     }
 
-    // also try to delete the link token this peer delegated to us
-    let tokens = fetch_linked_tokens(&txn, peer_did)?;
-    let link_token = tokens.iter().find(|t| t.aud_did == user.user_id);
-    // We don't error out if below fails. Since its a cleanup process and returning error leaks abstraction of reverse delegation while linking
-    // See core::network::mod.rs::initiate_device_linking()
-    if let Some(token) = link_token {
-        if let Err(err) = delete_token_by_cid(&txn, &token.cid) {
-            log::error!(
-                "Failed to delete the delegation token from peer due to {:?}",
-                err
-            )
-        };
-    } else {
-        log::error!("Delegation token from the peer not found")
-    };
     delete_user(&txn, peer_did)?;
     txn.commit()?;
     Ok(())
@@ -423,6 +398,14 @@ pub fn delete_token_by_cid(conn: &Connection, cid: &str) -> Result<()> {
     let mut stmt = conn.prepare("DELETE FROM tokens WHERE cid= ?1")?;
     match stmt.execute([cid]) {
         Ok(0) => Err(anyhow!("Token was not deleted")),
+        Ok(_) => Ok(()),
+        Err(err) => Err(anyhow!(err.to_string())),
+    }
+}
+
+pub fn delete_tokens_by_peer(conn: &Connection, peer_id: &str) -> Result<()> {
+    let mut stmt = conn.prepare("DELETE FROM tokens WHERE aud_did= ?1 or did = ?1")?;
+    match stmt.execute([peer_id]) {
         Ok(_) => Ok(()),
         Err(err) => Err(anyhow!(err.to_string())),
     }
@@ -937,6 +920,47 @@ pub mod tests {
         )
         .unwrap();
         conn
+    }
+
+    #[test]
+    fn revoke_peer_deletes_tokens_in_both_directions_only() -> Result<()> {
+        let conn = setup_db_schema();
+        let peer = "did:key:peer";
+        save_peer_account_db(&conn, peer, "peer")?;
+        for (id, did, audience) in [
+            ("outbound", "did:key:local", peer),
+            ("inbound", peer, "did:key:local"),
+            ("unrelated", "did:key:local", "did:key:other"),
+        ] {
+            conn.execute(
+                "INSERT INTO tokens (id, did, cid, token, created_at, updated_at, type, aud_did)
+                 VALUES (?1, ?2, ?1, ?1, 0, 0, 'linked', ?3)",
+                (id, did, audience),
+            )?;
+        }
+
+        revoke_peer(peer, &conn)?;
+
+        assert!(get_user(&conn, peer)?.is_none());
+        assert!(fetch_token_by_cid("outbound", &conn)?.is_none());
+        assert!(fetch_token_by_cid("inbound", &conn)?.is_none());
+        assert!(fetch_token_by_cid("unrelated", &conn)?.is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn revoke_peer_rolls_back_token_deletion_if_peer_is_missing() -> Result<()> {
+        let conn = setup_db_schema();
+        let peer = "did:key:missing-peer";
+        conn.execute(
+            "INSERT INTO tokens (id, did, cid, token, created_at, updated_at, type, aud_did)
+             VALUES ('outbound', 'did:key:local', 'outbound', 'outbound', 0, 0, 'linked', ?1)",
+            [peer],
+        )?;
+
+        assert!(revoke_peer(peer, &conn).is_err());
+        assert!(fetch_token_by_cid("outbound", &conn)?.is_some());
+        Ok(())
     }
 
     #[test]
