@@ -33,8 +33,10 @@ use crate::{
             authz::{
                 capability::{Capability, RemoteInferenceCaps, RemoteInferenceCapsCommand},
                 token::{
+                    
                     Token, add_token, create_invocation_token, fetch_current_device_linked_token,
                     parse_invocation_token, verify_invocation,
+                    
                 },
             },
             get_did_from_public_key, get_public_key_from_did,
@@ -608,9 +610,11 @@ async fn process_connect_params(
     db_conn: tokio_rusqlite::Connection,
 ) -> Result<Token> {
     // try to parse it as a ucan token, if parse, add_token, then return DID
+    
     if let Ok(token) = Token::parse_ucan_delegation(&conn_params.connect_param) {
         let nickname = token.nickname.as_deref();
         add_token(&conn_params.connect_param, db_conn.clone(), nickname).await
+        
     } else {
         let did = db_conn
             .call(|conn| get_did_from_device_handle(conn_params.connect_param, conn))
@@ -783,11 +787,13 @@ mod tests {
         let delegation_chain =
             DelegationChain::from_delegation_bytes(vec![delegation.encoded().to_vec()])?;
         if store_proof {
+            
             let encoded =
                 String::from_utf8(Container::from(&delegation_chain).encode(Tag::Base64)?)?;
             let token = Token::parse_ucan_delegation(&encoded)?;
             db.common.execute(
                 "INSERT INTO tokens (id, did, token, cid, created_at, updated_at, type, aud_did, nickname, delegation_chain) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                
                 tokio_rusqlite::rusqlite::params![
                     token.id,
                     token.did,
@@ -798,7 +804,9 @@ mod tests {
                     token.r#type,
                     token.aud_did,
                     token.nickname,
+                    
                     token.delegation_chain,
+                    
                 ],
             )?;
         }
