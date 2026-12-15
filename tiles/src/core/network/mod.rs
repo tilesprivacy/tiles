@@ -5,6 +5,7 @@ use std::{collections::HashMap, str::FromStr, sync::Arc, time::Duration};
 
 use anyhow::{Context, Result, anyhow};
 use axum::body::Bytes;
+use dialog_ucan::time::TimeRange;
 use futures_util::{StreamExt, TryStreamExt};
 use iroh::{
     Endpoint, EndpointAddr, EndpointId, NET_REPORT_TIMEOUT, PublicKey, Signature,
@@ -31,10 +32,14 @@ use crate::{
     core::{
         account::{
             self,
-            authz::capability::Capability,
-            authz::token::{
-                Token, TokenType, add_token, create_auth_invocation_token, create_invocation_token,
-                create_token, fetch_delegated_tokens, parse_invocation_token, verify_invocation,
+            authz::{
+                TokenCreateRequest,
+                capability::Capability,
+                token::{
+                    POWERLINE_EXPIRATION_SECS, Token, TokenType, add_token,
+                    create_auth_invocation_token, create_invocation_token, create_token,
+                    fetch_delegated_tokens, parse_invocation_token, verify_invocation,
+                },
             },
             get_did_from_public_key, get_public_key_from_did, get_random_bytes,
             local::{User, get_app_secret_key, get_current_user},
@@ -419,7 +424,9 @@ async fn handle_device_link_events(
 
             let conn = get_db_conn(&DBTYPE::COMMON)?;
 
-            if let Err(err) = add_token(peer_delegation_token, &conn, nickname.as_deref()) {
+            if let Err(err) =
+                add_token(peer_delegation_token, conn.into(), nickname.as_deref()).await
+            {
                 let err_reason = format!("adding peer delegation token failed due to {:?}", err);
 
                 return handle_device_link_rejection_by_listener(
@@ -561,13 +568,13 @@ async fn handle_sync_events(
     }
 }
 
-async fn verify_invocation_token(auth_token: &str, msg: &NetworkMessage) -> Result<()> {
+async fn verify_invocation_token(auth_token: &str, msg: &NetworkMessage) -> Result<TimeRange> {
     let invocation = parse_invocation_token(auth_token)?;
     if invocation.issuer().as_str() != msg.from_did || invocation.audience().as_str() != msg.to_did
     {
         return Err(anyhow!("Invocation token not belong to sender"));
     }
-    verify_invocation(invocation).await
+    verify_invocation(invocation, get_db_conn(&DBTYPE::COMMON)?.into()).await
 }
 
 /// Creats an Iroh endpoint. All the tiles communication references this endpoint
@@ -683,6 +690,7 @@ pub async fn initiate_device_linking(link_token: &str, gossip: Gossip) -> Result
     let delegated_tokens =
         fetch_delegated_tokens(&delegation_token.aud_did, &conn, Some(TokenType::Linked))?;
 
+    let async_conn: tokio_rusqlite::Connection = conn.into();
     // Checking if this device already has a powerline ucan token to the issuer. If yes, send it. Else create a reverse ucan token that delegates all the caps to A
     let peer_delegation_token = if let Some(issuer_delegated_token) = delegated_tokens
         .into_iter()
@@ -692,16 +700,20 @@ pub async fn initiate_device_linking(link_token: &str, gossip: Gossip) -> Result
     } else {
         // create a reverse delegated token
         create_token(
-            &delegation_token.did,
-            user.username.as_deref(),
-            Capability::All,
+            TokenCreateRequest {
+                aud_nickname: user.username.clone(),
+                capability: Capability::All,
+                aud_did: delegation_token.did.clone(),
+                expiration_from_now_secs: POWERLINE_EXPIRATION_SECS,
+            },
+            async_conn.clone(),
         )
         .await?
     };
 
     // create invocation token
     let invocation_token =
-        create_invocation_token(vec![link_token], conn.into(), Capability::All).await?;
+        create_invocation_token(vec![link_token], async_conn, Capability::All).await?;
 
     let device_link_topic = format!("tiles:{}", delegation_token.did);
     let device_link_topic_id = create_topic_id(&device_link_topic);

@@ -27,3 +27,10 @@ downloads
 server/stack/macos/requirements/
 
 node_modules/
+
+crates/tiles-license/worker/target/
+crates/tiles-license/worker/build/
+crates/tiles-license/worker/.wrangler/
+crates/tiles-license/worker/.dev.vars*
+crates/tiles-license/worker/.env*
+!crates/tiles-license/worker/*.example

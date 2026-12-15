@@ -9,7 +9,10 @@ use std::{
 };
 
 use crate::{
-    core::agent::pi::PiAgent,
+    core::{
+        agent::pi::PiAgent,
+        storage::db::{DbconnAsync, get_db_conn},
+    },
     daemon::{
         account::account_router,
         agent::agent_router,
@@ -96,6 +99,7 @@ pub struct AppState {
     pub models: model::Models,
     pub engines: Arc<engine::Engines>,
     pub network_state: AsyncRwLock<Option<NetworkState>>,
+    pub async_db_conn: AsyncRwLock<DbconnAsync>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -106,6 +110,8 @@ pub struct SimpleResponse {
 impl AppState {
     /// the routes under test never shut anything down, so the handles are inert
     pub fn for_tests() -> Self {
+        use crate::core::account::local::tests::setup_db_conn_v2_async;
+
         Self {
             shutdown_sender: watch::channel(false).0,
             vsn: env!("CARGO_PKG_VERSION").to_owned(),
@@ -134,6 +140,7 @@ impl AppState {
                 .expect("test engines"),
             ),
             network_state: None.into(),
+            async_db_conn: AsyncRwLock::new(setup_db_conn_v2_async()),
         }
     }
 }
@@ -487,7 +494,10 @@ pub async fn start_server(port: Option<u32>) -> Result<()> {
     let (web_ui_state, web_ui_listener) = web::bind().await;
     let models = model::Models::for_daemon()?;
     let engines = Arc::new(engine::Engines::for_daemon()?);
-
+    let async_db_conn = DbconnAsync {
+        chat: get_db_conn(&crate::core::storage::db::DBTYPE::CHAT)?.into(),
+        common: get_db_conn(&crate::core::storage::db::DBTYPE::COMMON)?.into(),
+    };
     let state = AppState {
         shutdown_sender: shutdown_tx,
         vsn: env!("CARGO_PKG_VERSION").to_owned(),
@@ -501,6 +511,7 @@ pub async fn start_server(port: Option<u32>) -> Result<()> {
         models,
         engines,
         network_state: None.into(),
+        async_db_conn: AsyncRwLock::new(async_db_conn),
     };
 
     let shared_state = Arc::new(state);

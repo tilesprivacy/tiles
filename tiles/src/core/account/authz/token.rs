@@ -11,11 +11,14 @@ use std::{
 use crate::{
     core::{
         account::{
-            authz::capability::{Capability, generate_commands_and_predicates},
+            authz::{
+                TokenCreateRequest,
+                capability::{Capability, generate_commands_and_predicates},
+            },
             get_signing_key,
             local::{ACCOUNT, fetch_token_by_cid, get_current_user},
         },
-        storage::db::{DBTYPE, call_error, get_db_conn},
+        storage::db::call_error,
     },
     utils::{config::get_app_name, get_unix_time_now},
 };
@@ -39,6 +42,9 @@ use tokio_rusqlite::rusqlite::{
 use uuid::Uuid;
 #[derive(Debug)]
 pub struct SameDidDelegation();
+
+// for powerline users (linked devices) the token expiration in 1 year
+pub const POWERLINE_EXPIRATION_SECS: u64 = 86400 * 365;
 
 /// Token schema
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -148,13 +154,15 @@ impl std::fmt::Display for SameDidDelegation {
 
 /// Create a Token which has ucan token string for the given `aud_did` with the given `Capability`
 pub async fn create_token(
-    aud_did: &str,
-    nickname: Option<&str>,
-    capability: Capability,
+    params: TokenCreateRequest,
+    common_db_conn: tokio_rusqlite::Connection,
 ) -> Result<Token> {
-    let db_conn = get_db_conn(&crate::core::storage::db::DBTYPE::COMMON)?;
-    let user = get_current_user(&db_conn)?;
-    validate_delegation_target(&user.user_id, aud_did)?;
+    let user = common_db_conn
+        .call(|conn| get_current_user(conn))
+        .await
+        .map_err(call_error)?;
+
+    validate_delegation_target(&user.user_id, &params.aud_did)?;
     let app_name = get_app_name();
     let signing_key = get_signing_key(&app_name, &user.user_id)
         .map_err(|e| anyhow!("Failed to process the key from keychain: {}", e))?;
@@ -163,17 +171,14 @@ pub async fn create_token(
         .await
         .map_err(|_| anyhow!("Failed to convert the key to Ed25519"))?;
     log::info!("issuer did {}", issuer.ed25519_did());
-    // TODO: Getting a db conn again here, cuz the await above could move a
-    // db reference to another thread. Use tokio-tokio_rusqlite::rusqlite
-    let db_conn = get_db_conn(&crate::core::storage::db::DBTYPE::COMMON)?;
 
-    let token = generate_delegation_token(issuer, aud_did, nickname, capability, db_conn).await?;
+    let token = generate_delegation_token(issuer, params, common_db_conn).await?;
     Ok(token)
 }
 
-pub fn add_token(
+pub async fn add_token(
     delegation_token: &str,
-    db_conn: &Connection,
+    db_conn: tokio_rusqlite::Connection,
     nickname: Option<&str>,
 ) -> Result<Token> {
     let delegation_token_bytes = data_encoding::BASE64
@@ -182,35 +187,55 @@ pub fn add_token(
     let delegation: Delegation<Ed25519Signature> =
         serde_ipld_dagcbor::from_slice(&delegation_token_bytes).context("Invalid Delegation")?;
 
+    if delegation
+        .expiration()
+        .is_some_and(|expiration| expiration <= Timestamp::now())
+        || delegation.expiration().is_none()
+    {
+        bail!("Delegation token has expired or null");
+    }
+
     // if delegation command list is empty, that means powerline
     let token_type = if delegation.command().0.is_empty() {
         TokenType::Linked
     } else {
         TokenType::Peer
     };
-    let token = save_token(db_conn, delegation, nickname, token_type)?;
+    let nickname = nickname.map(str::to_owned);
+    let token = db_conn
+        .call(move |conn| {
+            let nick = nickname.as_deref();
+            save_token(conn, delegation, nick, token_type)
+        })
+        .await
+        .map_err(call_error)?;
     Ok(token)
 }
 /// Generates a UCAN delegation token and saves it in the DB
 async fn generate_delegation_token(
     issuer: Ed25519Signer,
-    aud_did: &str,
-    nickname: Option<&str>,
-    capabilities: Capability,
-    db_conn: Connection,
+    params: TokenCreateRequest,
+    common_db_conn: tokio_rusqlite::Connection,
 ) -> Result<Token> {
-    let aud_did = Did::from_str(aud_did)?;
+    if params.expiration_from_now_secs == 0 {
+        return Err(anyhow!(
+            "Token expiration must be greater than zero seconds"
+        ));
+    }
+    let expiration = SystemTime::now()
+        .checked_add(Duration::from_secs(params.expiration_from_now_secs))
+        .ok_or_else(|| anyhow!("Token expiration is too large"))?;
+
+    let aud_did = Did::from_str(&params.aud_did)?;
     let subject = Subject::Specific(Did::from_str(&issuer.ed25519_did().to_string())?);
-    let (commands, predicates, token_type) = generate_commands_and_predicates(capabilities);
+    let (commands, predicates, token_type) = generate_commands_and_predicates(params.capability);
     let delegation = DelegationBuilder::<Ed25519Signature>::new()
         .issuer(issuer)
         .audience(&aud_did)
         .subject(subject)
         .policy(predicates)
-        //TODO: generating token with an expiry of an year, assuming this is for powerline user, will make it configurable when we do on-demand remote_inference
-        .expiration(Timestamp::new(
-            SystemTime::now() + Duration::from_secs(86400 * 365),
-        )?)
+        .not_before(Timestamp::now())
+        .expiration(Timestamp::new(expiration)?)
         .command(commands)
         .try_build()
         .await
@@ -220,9 +245,16 @@ async fn generate_delegation_token(
     let nickname = if matches!(token_type, TokenType::Linked) {
         None
     } else {
-        nickname
+        params.aud_nickname
     };
-    let delegation_token = save_token(&db_conn, delegation, nickname, token_type)?;
+    let delegation_token = common_db_conn
+        .call(move |conn| {
+            let nick = nickname.as_deref();
+            save_token(conn, delegation, nick, token_type)
+        })
+        .await
+        .map_err(call_error)?;
+
     Ok(delegation_token)
 }
 
@@ -340,10 +372,12 @@ pub async fn create_auth_invocation_token(
         .call(|conn| get_current_user(conn))
         .await
         .map_err(call_error)?;
-    let delegated_tokens = common_conn
+    let mut delegated_tokens = common_conn
         .call(move |conn| fetch_delegated_tokens(&sub_did, conn, None))
         .await
         .map_err(call_error)?;
+
+    delegated_tokens.sort_by_key(|b| std::cmp::Reverse(b.created_at));
 
     // we need to find the delegated token, that can cover the capability
     // we needed for the invocation and not expired
@@ -394,17 +428,6 @@ fn is_valid_delegation_for_invocation_command(
 
     let is_time_valid = TimeRange::from(delegation).check(&Timestamp::now()).is_ok();
     delegation.audience().as_str() == user_did && inv_cmds.starts_with(del_cmds) && is_time_valid
-} // TODO: Later add more validations as in  expiry, signature or are theses
-// done while parsingto a Delegation struct
-pub fn is_valid_delegation(token: &str) -> Result<()> {
-    if let Ok(token_bytes) = data_encoding::BASE64.decode(token.as_bytes())
-        && let Ok(_delegation) =
-            serde_ipld_dagcbor::from_slice::<Delegation<Ed25519Signature>>(&token_bytes)
-    {
-        Ok(())
-    } else {
-        Err(anyhow!("Invalid UCAN token"))
-    }
 }
 
 async fn generate_invocation_token(
@@ -423,11 +446,21 @@ async fn generate_invocation_token(
         delegations.push(serde_ipld_dagcbor::from_slice(&token_delegated_in_bytes)?)
     }
 
+    // prolly no need to set since invocation check returns TimeRange. It won't, but maybe InvocationChain might. Phase 5
+    let last_delegation = delegations
+        .last()
+        .context("Its impossible to have a none value")?;
+
+    let Some(last_delegation_expiry) = last_delegation.expiration() else {
+        bail!("Delegation must hav a non-null expiry")
+    };
+
     let invocation = InvocationBuilder::<Ed25519Signature>::new()
         .issuer(issuer)
         .audience(delegations[0].issuer())
         .subject(delegations[0].issuer())
         .command(commands)
+        .expiration(last_delegation_expiry)
         .proofs(delegations.iter().map(|d| d.to_cid()).collect())
         .try_build()
         .await?;
@@ -440,16 +473,10 @@ async fn generate_invocation_token(
     Ok(invocation_token)
 }
 
-pub async fn verify_invocation(invocation: Invocation<Ed25519Signature>) -> Result<()> {
-    let db_conn: Connection = get_db_conn(&DBTYPE::COMMON)?;
-
-    verify_invocation_with_conn(invocation, db_conn).await
-}
-
-pub(crate) async fn verify_invocation_with_conn(
+pub async fn verify_invocation(
     invocation: Invocation<Ed25519Signature>,
-    db_conn: Connection,
-) -> Result<()> {
+    db_conn: tokio_rusqlite::Connection,
+) -> Result<TimeRange> {
     process_invocation_verification(invocation, db_conn).await
 }
 
@@ -464,14 +491,21 @@ pub fn parse_invocation_token(invocation_token: &str) -> Result<Invocation<Ed255
 
 async fn process_invocation_verification(
     invocation: Invocation<Ed25519Signature>,
-    db_conn: Connection,
-) -> Result<()> {
+    db_conn: tokio_rusqlite::Connection,
+) -> Result<TimeRange> {
     let hash_store: HashMap<Cid, Arc<Delegation<Ed25519Signature>>> = HashMap::new();
 
     let delegation_store: Arc<Mutex<HashMap<Cid, Arc<Delegation<Ed25519Signature>>>>> =
         Arc::new(Mutex::new(hash_store));
 
-    let tokens = fetch_delegated_tokens(invocation.audience().as_ref(), &db_conn, None)?;
+    let audience = invocation.audience().to_string();
+    let tokens = db_conn
+        .call(move |conn| {
+            let aud_str = audience.as_str();
+            fetch_delegated_tokens(aud_str, conn, None)
+        })
+        .await
+        .map_err(call_error)?;
 
     {
         let mut delegation_store_guard = delegation_store.lock().unwrap();
@@ -494,10 +528,10 @@ async fn process_invocation_verification(
     let ctx = VerificationContext::at(&env, Some(Timestamp::now()));
 
     match invocation.check::<Sendable, _, _, _>(&ctx).await {
-        Ok(_res) => Ok(()),
+        Ok(res) => Ok(res),
         Err(err) => {
             warn!("Invocation verification failed due to {:?}", err);
-            Err(anyhow!("Invocation verification failed due to {:?}", err))
+            Err(err.into())
         }
     }
 }
@@ -588,12 +622,15 @@ pub fn fetch_linked_tokens(conn: &Connection, issuer_did: &str) -> Result<Vec<To
 mod tests {
     use serde_json::json;
 
-    use crate::core::account::{
-        authz::capability::{SyncCaps, SyncCapsCommand},
-        local::{
-            UserQueryOptions, create_dummy_user, fetch_users, get_user, get_user_info, revoke_peer,
-            save_peer_account_db, tests::setup_db_conn_v2,
+    use crate::{
+        core::account::{
+            authz::capability::{SyncCaps, SyncCapsCommand},
+            local::{
+                UserQueryOptions, create_dummy_user, fetch_users, get_user, get_user_info,
+                revoke_peer, save_peer_account_db, tests::setup_db_conn_v2,
+            },
         },
+        utils::get_seconds_from_timerange,
     };
 
     use super::*;
@@ -607,6 +644,55 @@ mod tests {
         assert_eq!(error.to_string(), "Cannot delegate to oneself");
     }
 
+    #[test]
+    fn token_create_request_rejects_invalid_expiration_values() {
+        let valid_request = json!({
+            "aud_did": "did:key:z6Mkp1F7iJfUaj8Yp9nBNEvL3pCz42QBHtzaV4JQw3xjn5ww",
+            "aud_nickname": null,
+            "capability": { "type": "all" },
+            "expiration_from_now_secs": 60,
+        });
+        assert!(serde_json::from_value::<TokenCreateRequest>(valid_request).is_ok());
+
+        for expiration in [json!(-1), json!(1.5), json!("60"), json!(null)] {
+            let request = json!({
+                "aud_did": "did:key:z6Mkp1F7iJfUaj8Yp9nBNEvL3pCz42QBHtzaV4JQw3xjn5ww",
+                "aud_nickname": null,
+                "capability": { "type": "all" },
+                "expiration_from_now_secs": expiration,
+            });
+
+            assert!(
+                serde_json::from_value::<TokenCreateRequest>(request).is_err(),
+                "expiration {expiration} must be rejected"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn generate_token_rejects_invalid_expiration() {
+        let signer = Ed25519Signer::import(&[80; 32]).await.unwrap();
+        let db_conn = setup_db_conn_v2();
+        let _user = create_dummy_user(&db_conn.common, None);
+        let db_conn_async: tokio_rusqlite::Connection = db_conn.common.into();
+
+        for seconds in [0, u64::MAX] {
+            let result = generate_delegation_token(
+                signer.clone(),
+                TokenCreateRequest {
+                    aud_did: "did:key:z6Mkp1F7iJfUaj8Yp9nBNEvL3pCz42QBHtzaV4JQw3xjn5ww".to_owned(),
+                    aud_nickname: None,
+                    capability: Capability::All,
+                    expiration_from_now_secs: seconds,
+                },
+                db_conn_async.clone(),
+            )
+            .await;
+
+            assert!(result.is_err(), "expiration {seconds} must be rejected");
+        }
+    }
+
     #[tokio::test]
     async fn test_generate_token() {
         let signer = Ed25519Signer::import(&[80; 32]).await.unwrap();
@@ -614,10 +700,13 @@ mod tests {
         let _user = create_dummy_user(&db_conn.common, None);
         let token = generate_delegation_token(
             signer,
-            "did:key:z6Mkp1F7iJfUaj8Yp9nBNEvL3pCz42QBHtzaV4JQw3xjn5ww",
-            None,
-            Capability::All,
-            db_conn.common,
+            TokenCreateRequest {
+                aud_did: "did:key:z6Mkp1F7iJfUaj8Yp9nBNEvL3pCz42QBHtzaV4JQw3xjn5ww".to_owned(),
+                aud_nickname: None,
+                capability: Capability::All,
+                expiration_from_now_secs: POWERLINE_EXPIRATION_SECS,
+            },
+            db_conn.common.into(),
         )
         .await;
 
@@ -645,9 +734,17 @@ mod tests {
     async fn test_generate_token_with_invalid_aud_did() {
         let signer = Ed25519Signer::import(&[80; 32]).await.unwrap();
         let db_conn = setup_db_conn_v2();
-        let token =
-            generate_delegation_token(signer, "did:ka", None, Capability::All, db_conn.common)
-                .await;
+        let token = generate_delegation_token(
+            signer,
+            TokenCreateRequest {
+                aud_did: "did:ka".to_owned(),
+                aud_nickname: None,
+                capability: Capability::All,
+                expiration_from_now_secs: POWERLINE_EXPIRATION_SECS,
+            },
+            db_conn.common.into(),
+        )
+        .await;
         assert!(token.is_err())
     }
 
@@ -661,13 +758,16 @@ mod tests {
         let _user = create_dummy_user(&db.common, None);
         let token = generate_delegation_token(
             signer,
-            audience_did,
-            Some("alice"),
-            Capability::Sync(SyncCaps {
-                session_ids: None,
-                command: SyncCapsCommand::Push,
-            }),
-            db.common,
+            TokenCreateRequest {
+                aud_did: audience_did.to_owned(),
+                aud_nickname: Some("alice".to_owned()),
+                capability: Capability::Sync(SyncCaps {
+                    session_ids: None,
+                    command: SyncCapsCommand::Push,
+                }),
+                expiration_from_now_secs: POWERLINE_EXPIRATION_SECS,
+            },
+            db.common.into(),
         )
         .await
         .unwrap();
@@ -689,57 +789,92 @@ mod tests {
         assert_eq!(commands, delegation.command().0);
     }
 
-    #[test]
-    fn test_valid_add_token() {
+    #[tokio::test]
+    async fn test_valid_add_token() {
         let token = "glhAPHPmeDM0le3YVN4oBkDEg6Yz0lqOIRo5HqkUQbbv3Kdh1jvig7YhpfC9fSO8FXaDP1MZXnz+nnuAT/YfwJ/KAqJhaEg0Ae0B7QETcXN1Y2FuL2RsZ0AxLjAuMC1yYy4xp2NhdWR4IGRpZDpwbGM6bWJrNndnbXhpYXRvdHp5NWIzcTU3bmF3Y2NtZGEvY2V4cBp87SFjY2lzc3g4ZGlkOmtleTp6Nk1rcWtQWVUzZVVTczdQZzROc1NUTmJtOWhLWjRNVTk5N3dLRmJCd3Q5Z0Q1azVjcG9sgGNzdWJ4OGRpZDprZXk6ejZNa3FrUFlVM2VVU3M3UGc0TnNTVE5ibTloS1o0TVU5OTd3S0ZiQnd0OWdENWs1ZW5vbmNlUEHHpLSbdxgpK1QfeHvBxmQ=";
 
         let db_conn = setup_db_conn_v2();
-        let _user = create_dummy_user(&db_conn.common, None);
-        let resp = add_token(token, &db_conn.common, None);
+        let db_conn_async: tokio_rusqlite::Connection = db_conn.common.into();
+        let _user = db_conn_async
+            .call(|conn| Ok(create_dummy_user(conn, None)))
+            .await
+            .map_err(call_error);
+        let resp = add_token(token, db_conn_async.clone(), None).await;
 
         assert!(resp.is_ok());
         let token_struct = resp.unwrap();
         assert_eq!(token_struct.token, token);
         assert_eq!(token_struct.r#type, TokenType::Linked);
+        let aud_did = token_struct.aud_did.clone();
+        let peer = db_conn_async
+            .call(move |conn| {
+                let aud_ref = aud_did.as_str();
+                get_user_info(conn, aud_ref)
+            })
+            .await
+            .map_err(call_error)
+            .unwrap();
 
-        let peer = get_user_info(&db_conn.common, &token_struct.aud_did).unwrap();
         assert_eq!(peer.username, None);
         assert!(matches!(peer.account_type, ACCOUNT::PEER));
     }
 
-    #[test]
-    fn test_valid_add_token_but_with_same_name() {
+    #[tokio::test]
+    async fn test_valid_add_token_but_with_same_name() {
         let token = "glhAPHPmeDM0le3YVN4oBkDEg6Yz0lqOIRo5HqkUQbbv3Kdh1jvig7YhpfC9fSO8FXaDP1MZXnz+nnuAT/YfwJ/KAqJhaEg0Ae0B7QETcXN1Y2FuL2RsZ0AxLjAuMC1yYy4xp2NhdWR4IGRpZDpwbGM6bWJrNndnbXhpYXRvdHp5NWIzcTU3bmF3Y2NtZGEvY2V4cBp87SFjY2lzc3g4ZGlkOmtleTp6Nk1rcWtQWVUzZVVTczdQZzROc1NUTmJtOWhLWjRNVTk5N3dLRmJCd3Q5Z0Q1azVjcG9sgGNzdWJ4OGRpZDprZXk6ejZNa3FrUFlVM2VVU3M3UGc0TnNTVE5ibTloS1o0TVU5OTd3S0ZiQnd0OWdENWs1ZW5vbmNlUEHHpLSbdxgpK1QfeHvBxmQ=";
 
         let db_conn = setup_db_conn_v2();
-        let _user = create_dummy_user(
-            &db_conn.common,
-            Some("did:key:z6MkqkPYU3eUSs7Pg4NsSTNbm9hKZ4MU997wKFbBwt9gD5k5".to_string()),
-        );
-        let resp = add_token(token, &db_conn.common, Some("bunty"));
+        let db_conn_async: tokio_rusqlite::Connection = db_conn.common.into();
+
+        let _user = db_conn_async
+            .call(|conn| {
+                Ok(create_dummy_user(
+                    conn,
+                    Some("did:key:z6MkqkPYU3eUSs7Pg4NsSTNbm9hKZ4MU997wKFbBwt9gD5k5".to_string()),
+                ))
+            })
+            .await
+            .map_err(call_error);
+
+        let resp = add_token(token, db_conn_async.clone(), Some("bunty")).await;
 
         assert!(resp.is_ok());
         let token_struct = resp.unwrap();
         assert_eq!(token_struct.token, token);
         assert_eq!(token_struct.r#type, TokenType::Linked);
+        let aud_did = token_struct.aud_did.clone();
+        let peer = db_conn_async
+            .call(move |conn| {
+                let aud_ref = aud_did.as_str();
+                get_user_info(conn, aud_ref)
+            })
+            .await
+            .map_err(call_error)
+            .unwrap();
 
-        let peer = get_user_info(&db_conn.common, &token_struct.aud_did).unwrap();
         assert_eq!(peer.username, Some("bunty".to_string()));
         assert!(matches!(peer.account_type, ACCOUNT::PEER));
 
         let token = "glhARHCdirxNbF0FacMvSW5Se+eNV5yPkVtq9EliSNX879iYM4bZEQwQsDzl5HFFtX8A+ETBX17dz2u3Ihjdqi6rD6JhaEg0Ae0B7QETcXN1Y2FuL2RsZ0AxLjAuMC1yYy4xp2NhdWR4OGRpZDprZXk6ejZNa3FQbnZwMnhFUWFiRlo4bzF2eEFzOUJGVDJkTXVZM0cyaThXdjNKRHNOUDFNY2NtZGEvY2V4cBpszCIRY2lzc3g4ZGlkOmtleTp6Nk1rcWtQWVUzZVVTczdQZzROc1NUTmJtOWhLWjRNVTk5N3dLRmJCd3Q5Z0Q1azVjcG9sgGNzdWJ4OGRpZDprZXk6ejZNa3FrUFlVM2VVU3M3UGc0TnNTVE5ibTloS1o0TVU5OTd3S0ZiQnd0OWdENWs1ZW5vbmNlUIkXrgZSswKCMsMtZGovTkQ=";
-        let resp = add_token(token, &db_conn.common, Some("bunty"));
-        let peers = fetch_users(
-            &db_conn.common,
-            UserQueryOptions {
-                user_ids: Some(vec![
-                    "did:plc:mbk6wgmxiatotzy5b3q57naw".to_string(),
-                    "did:key:z6MkqPnvp2xEQabFZ8o1vxAs9BFT2dMuY3G2i8Wv3JDsNP1M".to_string(),
-                ]),
-                ..Default::default()
-            },
-        )
-        .unwrap();
+        let resp = add_token(token, db_conn_async.clone(), Some("bunty")).await;
+
+        let peers = db_conn_async
+            .call(|conn| {
+                fetch_users(
+                    conn,
+                    UserQueryOptions {
+                        user_ids: Some(vec![
+                            "did:plc:mbk6wgmxiatotzy5b3q57naw".to_string(),
+                            "did:key:z6MkqPnvp2xEQabFZ8o1vxAs9BFT2dMuY3G2i8Wv3JDsNP1M".to_string(),
+                        ]),
+                        ..Default::default()
+                    },
+                )
+            })
+            .await
+            .map_err(call_error)
+            .unwrap();
+
         assert!(
             peers
                 .iter()
@@ -749,8 +884,8 @@ mod tests {
 
         assert!(resp.is_ok())
     }
-    #[test]
-    fn test_add_token_with_none_nickname_does_not_upsert_existing_user() {
+    #[tokio::test]
+    async fn test_add_token_with_none_nickname_does_not_upsert_existing_user() {
         let token = "glhAPHPmeDM0le3YVN4oBkDEg6Yz0lqOIRo5HqkUQbbv3Kdh1jvig7YhpfC9fSO8FXaDP1MZXnz+nnuAT/YfwJ/KAqJhaEg0Ae0B7QETcXN1Y2FuL2RsZ0AxLjAuMC1yYy4xp2NhdWR4IGRpZDpwbGM6bWJrNndnbXhpYXRvdHp5NWIzcTU3bmF3Y2NtZGEvY2V4cBp87SFjY2lzc3g4ZGlkOmtleTp6Nk1rcWtQWVUzZVVTczdQZzROc1NUTmJtOWhLWjRNVTk5N3dLRmJCd3Q5Z0Q1azVjcG9sgGNzdWJ4OGRpZDprZXk6ejZNa3FrUFlVM2VVU3M3UGc0TnNTVE5ibTloS1o0TVU5OTd3S0ZiQnd0OWdENWs1ZW5vbmNlUEHHpLSbdxgpK1QfeHvBxmQ=";
         let peer_did = "did:key:z6MkqkPYU3eUSs7Pg4NsSTNbm9hKZ4MU997wKFbBwt9gD5k5";
 
@@ -758,14 +893,19 @@ mod tests {
         let _user = create_dummy_user(&db_conn.common, None);
         save_peer_account_db(&db_conn.common, peer_did, "existing-nickname").unwrap();
 
-        add_token(token, &db_conn.common, None).unwrap();
+        let db_conn_async: tokio_rusqlite::Connection = db_conn.common.into();
+        add_token(token, db_conn_async.clone(), None).await.unwrap();
 
-        let peer = get_user_info(&db_conn.common, peer_did).unwrap();
+        let peer = db_conn_async
+            .call(move |conn| get_user_info(conn, peer_did))
+            .await
+            .map_err(call_error)
+            .unwrap();
         assert_eq!(peer.username.as_deref(), Some("existing-nickname"));
     }
 
-    #[test]
-    fn test_revoke_token_deletes_linked_token() {
+    #[tokio::test]
+    async fn test_revoke_token_deletes_linked_token() {
         let token = "glhAPHPmeDM0le3YVN4oBkDEg6Yz0lqOIRo5HqkUQbbv3Kdh1jvig7YhpfC9fSO8FXaDP1MZXnz+nnuAT/YfwJ/KAqJhaEg0Ae0B7QETcXN1Y2FuL2RsZ0AxLjAuMC1yYy4xp2NhdWR4IGRpZDpwbGM6bWJrNndnbXhpYXRvdHp5NWIzcTU3bmF3Y2NtZGEvY2V4cBp87SFjY2lzc3g4ZGlkOmtleTp6Nk1rcWtQWVUzZVVTczdQZzROc1NUTmJtOWhLWjRNVTk5N3dLRmJCd3Q5Z0Q1azVjcG9sgGNzdWJ4OGRpZDprZXk6ejZNa3FrUFlVM2VVU3M3UGc0TnNTVE5ibTloS1o0TVU5OTd3S0ZiQnd0OWdENWs1ZW5vbmNlUEHHpLSbdxgpK1QfeHvBxmQ=";
         let token_bytes = data_encoding::BASE64.decode(token.as_bytes()).unwrap();
         let delegation: Delegation<Ed25519Signature> =
@@ -773,107 +913,103 @@ mod tests {
         let issuer_did = delegation.issuer().did().to_string();
 
         let db_conn = setup_db_conn_v2();
-        let user = create_dummy_user(&db_conn.common, Some(issuer_did.clone()));
-        let added_token = add_token(token, &db_conn.common, None).unwrap();
+        let _user = create_dummy_user(&db_conn.common, Some(issuer_did.clone()));
 
-        assert_eq!(
-            fetch_linked_tokens(&db_conn.common, &issuer_did)
-                .unwrap()
-                .len(),
-            1
-        );
+        let db_conn_async: tokio_rusqlite::Connection = db_conn.common.into();
+        let added_token = add_token(token, db_conn_async.clone(), None).await.unwrap();
 
-        assert!(
-            get_user(&db_conn.common, &added_token.aud_did)
-                .unwrap()
-                .is_some()
-        );
-        revoke_peer(&added_token.aud_did, &user, &db_conn.common).unwrap();
-
-        assert!(
-            get_user(&db_conn.common, &added_token.aud_did)
-                .unwrap()
-                .is_none()
-        );
-
-        assert!(
-            fetch_linked_tokens(&db_conn.common, &issuer_did)
-                .unwrap()
-                .is_empty()
-        );
+        db_conn_async
+            .call(move |conn| {
+                assert_eq!(fetch_linked_tokens(conn, &issuer_did)?.len(), 1);
+                assert!(get_user(conn, &added_token.aud_did)?.is_some());
+                revoke_peer(&added_token.aud_did, conn)?;
+                assert!(get_user(conn, &added_token.aud_did)?.is_none());
+                assert!(fetch_linked_tokens(conn, &issuer_did)?.is_empty());
+                Ok::<_, anyhow::Error>(())
+            })
+            .await
+            .map_err(call_error)
+            .unwrap();
     }
 
     #[test]
     fn test_revoke_token_returns_error_when_linked_token_is_missing() {
         let db_conn = setup_db_conn_v2();
-        let user = create_dummy_user(&db_conn.common, Some("did:plc:missing-issuer".to_owned()));
 
-        let result = revoke_peer("did:key:missing-peer", &user, &db_conn.common);
+        let result = revoke_peer("did:key:missing-peer", &db_conn.common);
 
         assert!(result.is_err());
     }
 
-    #[test]
-    fn test_fetching_linked_tokens() {
+    #[tokio::test]
+    async fn test_fetching_linked_tokens() {
         let token = "glhAPHPmeDM0le3YVN4oBkDEg6Yz0lqOIRo5HqkUQbbv3Kdh1jvig7YhpfC9fSO8FXaDP1MZXnz+nnuAT/YfwJ/KAqJhaEg0Ae0B7QETcXN1Y2FuL2RsZ0AxLjAuMC1yYy4xp2NhdWR4IGRpZDpwbGM6bWJrNndnbXhpYXRvdHp5NWIzcTU3bmF3Y2NtZGEvY2V4cBp87SFjY2lzc3g4ZGlkOmtleTp6Nk1rcWtQWVUzZVVTczdQZzROc1NUTmJtOWhLWjRNVTk5N3dLRmJCd3Q5Z0Q1azVjcG9sgGNzdWJ4OGRpZDprZXk6ejZNa3FrUFlVM2VVU3M3UGc0TnNTVE5ibTloS1o0TVU5OTd3S0ZiQnd0OWdENWs1ZW5vbmNlUEHHpLSbdxgpK1QfeHvBxmQ=";
 
         let db_conn = setup_db_conn_v2();
         let _user = create_dummy_user(&db_conn.common, None);
-        let resp = add_token(token, &db_conn.common, None);
+        let db_conn_async: tokio_rusqlite::Connection = db_conn.common.into();
+        let resp = add_token(token, db_conn_async.clone(), None).await;
 
         assert!(resp.is_ok());
 
-        let users = fetch_users(
-            &db_conn.common,
-            UserQueryOptions {
-                ..Default::default()
-            },
-        )
-        .unwrap();
+        let _users = db_conn_async
+            .call(|conn| fetch_users(conn, UserQueryOptions::default()))
+            .await
+            .map_err(call_error)
+            .unwrap();
 
-        println!("{:?}", users);
         let token_struct = resp.unwrap();
         assert_eq!(token_struct.token, token);
         assert_eq!(token_struct.r#type, TokenType::Linked);
-        let linked_tokens = fetch_linked_tokens(
-            &db_conn.common,
-            "did:key:z6MkqkPYU3eUSs7Pg4NsSTNbm9hKZ4MU997wKFbBwt9gD5k5",
-        )
-        .unwrap();
+        let linked_tokens = db_conn_async
+            .call(|conn| {
+                fetch_linked_tokens(
+                    conn,
+                    "did:key:z6MkqkPYU3eUSs7Pg4NsSTNbm9hKZ4MU997wKFbBwt9gD5k5",
+                )
+            })
+            .await
+            .map_err(call_error)
+            .unwrap();
 
         assert_eq!(linked_tokens.len(), 1)
     }
 
-    #[test]
-    fn test_valid_add_token_multiple_same_did_aud_did() {
+    #[tokio::test]
+    async fn test_valid_add_token_multiple_same_did_aud_did() {
         let token = "glhAPHPmeDM0le3YVN4oBkDEg6Yz0lqOIRo5HqkUQbbv3Kdh1jvig7YhpfC9fSO8FXaDP1MZXnz+nnuAT/YfwJ/KAqJhaEg0Ae0B7QETcXN1Y2FuL2RsZ0AxLjAuMC1yYy4xp2NhdWR4IGRpZDpwbGM6bWJrNndnbXhpYXRvdHp5NWIzcTU3bmF3Y2NtZGEvY2V4cBp87SFjY2lzc3g4ZGlkOmtleTp6Nk1rcWtQWVUzZVVTczdQZzROc1NUTmJtOWhLWjRNVTk5N3dLRmJCd3Q5Z0Q1azVjcG9sgGNzdWJ4OGRpZDprZXk6ejZNa3FrUFlVM2VVU3M3UGc0TnNTVE5ibTloS1o0TVU5OTd3S0ZiQnd0OWdENWs1ZW5vbmNlUEHHpLSbdxgpK1QfeHvBxmQ=";
 
         let did = "did:key:z6MkqkPYU3eUSs7Pg4NsSTNbm9hKZ4MU997wKFbBwt9gD5k5";
         let db_conn = setup_db_conn_v2();
         let _user = create_dummy_user(&db_conn.common, None);
-        let resp = add_token(token, &db_conn.common, None);
+        let db_conn_async: tokio_rusqlite::Connection = db_conn.common.into();
+        let resp = add_token(token, db_conn_async.clone(), None).await;
         assert!(resp.is_ok());
 
         assert_eq!(resp.unwrap().token, token);
 
         let tokenb = "glhACMCMJFAYFQBP/AwhUuH6A1B5eQWo1EWBg5X8B5CXAyDAb/LhTSM6ndct/N/0rz2K2tdOLkUFAkowwR4sd02zCKJhaEg0Ae0B7QETcXN1Y2FuL2RsZ0AxLjAuMC1yYy4xp2NhdWR4IGRpZDpwbGM6bWJrNndnbXhpYXRvdHp5NWIzcTU3bmF3Y2NtZGEvY2V4cBp87SJYY2lzc3g4ZGlkOmtleTp6Nk1rcWtQWVUzZVVTczdQZzROc1NUTmJtOWhLWjRNVTk5N3dLRmJCd3Q5Z0Q1azVjcG9sgGNzdWJ4OGRpZDprZXk6ejZNa3FrUFlVM2VVU3M3UGc0TnNTVE5ibTloS1o0TVU5OTd3S0ZiQnd0OWdENWs1ZW5vbmNlUFSdn3+p0ErihX4qr3oZZFo=";
 
-        let _resp = add_token(tokenb, &db_conn.common, None);
+        let _resp = add_token(tokenb, db_conn_async.clone(), None).await;
 
-        let added_tokens =
-            fetch_delegated_tokens(did, &db_conn.common, Some(TokenType::Linked)).unwrap();
+        let added_tokens = db_conn_async
+            .call(move |conn| fetch_delegated_tokens(did, conn, Some(TokenType::Linked)))
+            .await
+            .map_err(call_error)
+            .unwrap();
 
         assert_eq!(added_tokens[0].token, tokenb);
     }
 
-    #[test]
-    fn test_valid_add_token_multiple_same_did_aud_did_not_linked_device() {
+    #[tokio::test]
+    async fn test_valid_add_token_multiple_same_did_aud_did_not_linked_device() {
         let token = "glhADK2Ve9OyeCax365HyOtRP7y0H1qqfnZJjF8K2lcmCG5ludHKvWV7veoTTM0cuaqtkA+nNWrSVcexHrBobVCIBaJhaEg0Ae0B7QETcXN1Y2FuL2RsZ0AxLjAuMC1yYy4xp2NhdWR4IGRpZDpwbGM6bWJrNndnbXhpYXRvdHp5NWIzcTU3bmF3Y2NtZHEvcmVtb3RlX2luZmVyZW5jZWNleHAabKS2P2Npc3N4OGRpZDprZXk6ejZNa3FrUFlVM2VVU3M3UGc0TnNTVE5ibTloS1o0TVU5OTd3S0ZiQnd0OWdENWs1Y3BvbIBjc3VieDhkaWQ6a2V5Ono2TWtxa1BZVTNlVVNzN1BnNE5zU1ROYm05aEtaNE1VOTk3d0tGYkJ3dDlnRDVrNWVub25jZVCrDOFqEFvQ8bt4XBtHe9Bn";
 
         let did = "did:key:z6MkqkPYU3eUSs7Pg4NsSTNbm9hKZ4MU997wKFbBwt9gD5k5";
         let db_conn = setup_db_conn_v2();
         let _user = create_dummy_user(&db_conn.common, None);
-        let resp = add_token(token, &db_conn.common, None);
+        let db_conn_async: tokio_rusqlite::Connection = db_conn.common.into();
+        let resp = add_token(token, db_conn_async.clone(), None).await;
         assert!(resp.is_ok());
 
         let token_struct = resp.unwrap();
@@ -882,20 +1018,86 @@ mod tests {
 
         let tokenb = "glhAUlzEEyhWb4rmH/P0tjNv0cdxjSpZ2c4KiNhgOyRp06Kfps9pmUowDtLXUi+cpqO78AO8zQGHeMZIxDU++oBADaJhaEg0Ae0B7QETcXN1Y2FuL2RsZ0AxLjAuMC1yYy4xp2NhdWR4IGRpZDpwbGM6bWJrNndnbXhpYXRvdHp5NWIzcTU3bmF3Y2NtZHEvcmVtb3RlX2luZmVyZW5jZWNleHAabKS2dGNpc3N4OGRpZDprZXk6ejZNa3FrUFlVM2VVU3M3UGc0TnNTVE5ibTloS1o0TVU5OTd3S0ZiQnd0OWdENWs1Y3BvbIBjc3VieDhkaWQ6a2V5Ono2TWtxa1BZVTNlVVNzN1BnNE5zU1ROYm05aEtaNE1VOTk3d0tGYkJ3dDlnRDVrNWVub25jZVDLlcBTLJtaix333xmQXf5E";
 
-        let _resp = add_token(tokenb, &db_conn.common, None);
-        let added_tokens =
-            fetch_delegated_tokens(did, &db_conn.common, Some(TokenType::Peer)).unwrap();
+        let _resp = add_token(tokenb, db_conn_async.clone(), None).await;
+        let added_tokens = db_conn_async
+            .call(move |conn| fetch_delegated_tokens(did, conn, Some(TokenType::Peer)))
+            .await
+            .map_err(call_error)
+            .unwrap();
         assert_eq!(added_tokens[1].token, tokenb);
     }
-    #[test]
-    fn test_invalid_token_in_add_token() {
+    #[tokio::test]
+    async fn test_invalid_token_in_add_token() {
         let token = "glhAPHPmeDM0le3YVN4oBkDEg6Yz0lqOIRo5HqkUQbbv3Kdh1jvig7YhpfC9fSO8FXaDP1MZXnz+nnuAT/YfwJ/KAqJhaEg0Ae0B7QETcXN1Y2FuL2RsZ0AxLjAuMC1yYy4xp2NhdWR4IGRpZDpwbGM6bWJrNndnbXhpYXRvdHp5NWIzcTU3bmF3Y2NtZGEvY2V4cBp87SFjY2lzc3g4ZGlkOmtleTp6Nk1rcWtQWVUzZVVTczdQZzROc1NUTmJtOWhLWjRNVTk5N3dLRmJCd3Q5Z0Q1azVjcG9sgGNzdWJ4OGRpZDprZXk6ejZNa3FrUFlVM2VVU3M3UGc0TnNTVE5ibTloS1o0TVU5OTd3S0ZiQnd0OWdENWs1ZW5vbmNlUEHHpLSbdxgpK1QfeHvBxmQ";
 
         let db_conn = setup_db_conn_v2();
 
-        let resp = add_token(token, &db_conn.common, None);
+        let resp = add_token(token, db_conn.common.into(), None).await;
 
         assert!(resp.is_err());
+    }
+
+    #[tokio::test]
+    async fn add_token_rejects_expired_delegation_without_saving_it() {
+        let signer = Ed25519Signer::import(&[80; 32]).await.unwrap();
+        let subject = Subject::Specific(Did::from_str(&signer.ed25519_did().to_string()).unwrap());
+        let audience =
+            Did::from_str("did:key:z6Mkp1F7iJfUaj8Yp9nBNEvL3pCz42QBHtzaV4JQw3xjn5ww").unwrap();
+        let (commands, predicates, _) = generate_commands_and_predicates(Capability::All);
+        let delegation = DelegationBuilder::<Ed25519Signature>::new()
+            .issuer(signer)
+            .audience(&audience)
+            .subject(subject)
+            .policy(predicates)
+            .expiration(Timestamp::new(SystemTime::now() - Duration::from_secs(60)).unwrap())
+            .command(commands)
+            .try_build()
+            .await
+            .unwrap();
+        let token = data_encoding::BASE64.encode(&serde_ipld_dagcbor::to_vec(&delegation).unwrap());
+
+        let db = setup_db_conn_v2();
+        let _user = create_dummy_user(&db.common, None);
+        let db_conn: tokio_rusqlite::Connection = db.common.into();
+
+        let error = add_token(&token, db_conn.clone(), None).await.unwrap_err();
+        assert_eq!(error.to_string(), "Delegation token has expired or null");
+        let saved_tokens = db_conn
+            .call(|conn| fetch_tokens(conn, TokenQueryOptions::default()))
+            .await
+            .unwrap();
+        assert!(saved_tokens.is_empty());
+    }
+
+    #[tokio::test]
+    async fn add_token_rejects_unbounded_delegation_without_saving_it() {
+        let signer = Ed25519Signer::import(&[80; 32]).await.unwrap();
+        let subject = Subject::Specific(Did::from_str(&signer.ed25519_did().to_string()).unwrap());
+        let audience =
+            Did::from_str("did:key:z6Mkp1F7iJfUaj8Yp9nBNEvL3pCz42QBHtzaV4JQw3xjn5ww").unwrap();
+        let (commands, predicates, _) = generate_commands_and_predicates(Capability::All);
+        let delegation = DelegationBuilder::<Ed25519Signature>::new()
+            .issuer(signer)
+            .audience(&audience)
+            .subject(subject)
+            .policy(predicates)
+            .command(commands)
+            .try_build()
+            .await
+            .unwrap();
+        let token = data_encoding::BASE64.encode(&serde_ipld_dagcbor::to_vec(&delegation).unwrap());
+
+        let db = setup_db_conn_v2();
+        let _user = create_dummy_user(&db.common, None);
+        let db_conn: tokio_rusqlite::Connection = db.common.into();
+
+        let error = add_token(&token, db_conn.clone(), None).await.unwrap_err();
+        assert_eq!(error.to_string(), "Delegation token has expired or null");
+        let saved_tokens = db_conn
+            .call(|conn| fetch_tokens(conn, TokenQueryOptions::default()))
+            .await
+            .unwrap();
+        assert!(saved_tokens.is_empty());
     }
 
     #[tokio::test]
@@ -904,12 +1106,16 @@ mod tests {
         let issued_signer = Ed25519Signer::import(&[80; 32]).await.unwrap();
         let audience_signer = Ed25519Signer::import(&[100; 32]).await.unwrap();
         let _user = create_dummy_user(&db_conn.common, None);
+        let db_conn_async: tokio_rusqlite::Connection = db_conn.common.into();
         let token_delegated = generate_delegation_token(
             issued_signer,
-            &audience_signer.ed25519_did().to_string(),
-            None,
-            Capability::All,
-            db_conn.common,
+            TokenCreateRequest {
+                aud_did: audience_signer.ed25519_did().to_string(),
+                aud_nickname: None,
+                capability: Capability::All,
+                expiration_from_now_secs: POWERLINE_EXPIRATION_SECS,
+            },
+            db_conn_async.clone(),
         )
         .await
         .unwrap();
@@ -934,17 +1140,9 @@ mod tests {
         let _inv: Invocation<Ed25519Signature> =
             serde_ipld_dagcbor::from_slice(&invocation_token_bytes).unwrap();
 
-        let db_conn = setup_db_conn_v2();
-        let token_delegated_in_bytes = data_encoding::BASE64
-            .decode(token_delegated.token.clone().as_bytes())
-            .unwrap();
-        let delegation: Delegation<Ed25519Signature> =
-            serde_ipld_dagcbor::from_slice(&token_delegated_in_bytes).unwrap();
-        let _user = create_dummy_user(&db_conn.common, None);
-        let _ = save_token(&db_conn.common, delegation, None, TokenType::Linked);
         let inv = parse_invocation_token(&invocation_token).unwrap();
         assert!(
-            process_invocation_verification(inv, db_conn.common)
+            process_invocation_verification(inv, db_conn_async)
                 .await
                 .is_ok()
         );
@@ -957,37 +1155,6 @@ mod tests {
         let _cap_s: Capability = serde_json::from_value(caps).unwrap();
     }
 
-    //TODO: Rework this test, once we add tokio-rusqlite
-    #[tokio::test]
-    async fn test_revoke_tokens() {
-        let db_conn = setup_db_conn_v2();
-        let _user = create_dummy_user(
-            &db_conn.common,
-            Some("did:key:z6Mkp1F7iJfUaj8Yp9nBNEvL3pCz42QBHtzaV4JQw3xjn5wl".to_string()),
-        );
-        let signer = Ed25519Signer::import(&[80; 32]).await.unwrap();
-        let _token = generate_delegation_token(
-            signer,
-            "did:key:z6Mkp1F7iJfUaj8Yp9nBNEvL3pCz42QBHtzaV4JQw3xjn5ww",
-            None,
-            Capability::All,
-            db_conn.common,
-        )
-        .await
-        .unwrap();
-
-        // let resp = add_token(&token.token, &db_conn.common, None);
-
-        // assert!(resp.is_ok());
-        // let token_struct = resp.unwrap();
-        // assert_eq!(token_struct.token, token.token);
-        // assert_eq!(token_struct.r#type, TokenType::Linked);
-        // let linked_tokens =
-        //     fetch_linked_tokens(&db_conn.common, "did:plc:mbk6wgmxiatotzy5b3q57naw").unwrap();
-
-        // assert_eq!(linked_tokens.len(), 1)
-    }
-
     #[tokio::test]
     async fn test_invocation_verification_w_escalated_command() {
         let db_conn = setup_db_conn_v2();
@@ -995,20 +1162,23 @@ mod tests {
         let audience_signer = Ed25519Signer::import(&[100; 32]).await.unwrap();
 
         let _user = create_dummy_user(&db_conn.common, None);
+        let db_conn_async: tokio_rusqlite::Connection = db_conn.common.into();
         let token_delegated = generate_delegation_token(
             issued_signer,
-            &audience_signer.ed25519_did().to_string(),
-            None,
-            Capability::Sync(SyncCaps {
-                session_ids: None,
-                command: SyncCapsCommand::All,
-            }),
-            db_conn.common,
+            TokenCreateRequest {
+                aud_did: audience_signer.ed25519_did().to_string(),
+                aud_nickname: None,
+                capability: Capability::Sync(SyncCaps {
+                    session_ids: None,
+                    command: SyncCapsCommand::All,
+                }),
+                expiration_from_now_secs: POWERLINE_EXPIRATION_SECS,
+            },
+            db_conn_async.clone(),
         )
         .await
         .unwrap();
 
-        println!("del\n{}", token_delegated.token.clone());
         let token_delegated_in_bytes = data_encoding::BASE64
             .decode(token_delegated.token.clone().as_bytes())
             .unwrap();
@@ -1023,25 +1193,16 @@ mod tests {
         .await
         .unwrap();
 
-        println!("{:?}", invocation_token);
         let invocation_token_bytes = data_encoding::BASE64
             .decode(invocation_token.as_bytes())
             .unwrap();
         let _inv: Invocation<Ed25519Signature> =
             serde_ipld_dagcbor::from_slice(&invocation_token_bytes).unwrap();
 
-        let db_conn = setup_db_conn_v2();
-        let token_delegated_in_bytes = data_encoding::BASE64
-            .decode(token_delegated.token.clone().as_bytes())
-            .unwrap();
-        let delegation: Delegation<Ed25519Signature> =
-            serde_ipld_dagcbor::from_slice(&token_delegated_in_bytes).unwrap();
-        let _user = create_dummy_user(&db_conn.common, None);
-        let _ = save_token(&db_conn.common, delegation, None, TokenType::Linked);
         let inv = parse_invocation_token(&invocation_token).unwrap();
 
         assert!(
-            process_invocation_verification(inv, db_conn.common)
+            process_invocation_verification(inv, db_conn_async)
                 .await
                 .is_err()
         );
@@ -1056,13 +1217,16 @@ mod tests {
         let _user = create_dummy_user(&db_conn.common, None);
         let token_delegated = generate_delegation_token(
             issued_signer,
-            &audience_signer.ed25519_did().to_string(),
-            None,
-            Capability::Sync(SyncCaps {
-                session_ids: None,
-                command: SyncCapsCommand::Pull,
-            }),
-            db_conn.common,
+            TokenCreateRequest {
+                aud_did: audience_signer.ed25519_did().to_string(),
+                aud_nickname: None,
+                capability: Capability::Sync(SyncCaps {
+                    session_ids: None,
+                    command: SyncCapsCommand::Pull,
+                }),
+                expiration_from_now_secs: POWERLINE_EXPIRATION_SECS,
+            },
+            db_conn.common.into(),
         )
         .await
         .unwrap();
@@ -1096,5 +1260,60 @@ mod tests {
             &Capability::All,
             &audience_signer.ed25519_did().to_string()
         ))
+    }
+
+    #[tokio::test]
+    async fn test_valid_delegation_expiry_for_inv() {
+        let db_conn = setup_db_conn_v2();
+        let issued_signer = Ed25519Signer::import(&[80; 32]).await.unwrap();
+        let audience_signer = Ed25519Signer::import(&[100; 32]).await.unwrap();
+
+        let common_conn_clone: tokio_rusqlite::Connection = db_conn.common.into();
+        let _user = common_conn_clone
+            .call(|conn| Ok(create_dummy_user(conn, None)))
+            .await
+            .map_err(call_error)
+            .unwrap();
+
+        let token_delegated = generate_delegation_token(
+            issued_signer,
+            TokenCreateRequest {
+                aud_did: audience_signer.ed25519_did().to_string(),
+                aud_nickname: None,
+                capability: Capability::Sync(SyncCaps {
+                    session_ids: None,
+                    command: SyncCapsCommand::Pull,
+                }),
+                expiration_from_now_secs: 300,
+            },
+            common_conn_clone.clone(),
+        )
+        .await
+        .unwrap();
+
+        let token_delegated_in_bytes = data_encoding::BASE64
+            .decode(token_delegated.token.clone().as_bytes())
+            .unwrap();
+        let _delegation: Delegation<Ed25519Signature> =
+            serde_ipld_dagcbor::from_slice(&token_delegated_in_bytes).unwrap();
+
+        let inv_token = generate_invocation_token(
+            audience_signer,
+            vec![&token_delegated.token.clone()],
+            Capability::Sync(SyncCaps {
+                session_ids: None,
+                command: SyncCapsCommand::Pull,
+            }),
+        )
+        .await
+        .unwrap();
+        println!("inv token {}", inv_token);
+        let inv = parse_invocation_token(&inv_token).unwrap();
+        let tr = verify_invocation(inv, common_conn_clone.clone())
+            .await
+            .unwrap();
+
+        let seconds_remaining = get_seconds_from_timerange(tr).unwrap();
+        assert!(seconds_remaining > 0 && seconds_remaining <= 300);
     }
 }
