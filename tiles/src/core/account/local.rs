@@ -654,11 +654,6 @@ pub mod tests {
     use tokio_rusqlite::rusqlite::Connection;
     use toml::Table;
 
-    fn use_sample_keyring_store() -> Result<()> {
-        keyring_core::set_default_store(keyring_core::sample::Store::new()?);
-        Ok(())
-    }
-
     #[test]
     fn test_get_root_user_details_empty_id() -> Result<()> {
         let config: Table = toml::from_str(
@@ -709,7 +704,6 @@ pub mod tests {
 
     #[tokio::test]
     async fn test_create_root_account_new() -> Result<()> {
-        use_sample_keyring_store()?;
         let config: Table = toml::from_str(
             r#"
                 [root-user]
@@ -738,7 +732,6 @@ pub mod tests {
 
     #[tokio::test]
     async fn test_create_root_account_new_w_nickname() -> Result<()> {
-        use_sample_keyring_store()?;
         let config: Table = toml::from_str(
             r#"
                 [root-user]

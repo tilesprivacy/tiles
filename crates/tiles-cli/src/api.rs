@@ -1578,7 +1578,7 @@ mod tests {
             })))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({
                 "status": "success",
-                "data": { "token": "delegated-token", "cid": "bafy-token" }
+                "data": { "delegation_chain": "delegated-token", "cid": "bafy-token" }
             })))
             .mount(&server)
             .await;
