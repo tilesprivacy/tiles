@@ -120,9 +120,20 @@ const COMMON_MIGRATION_ARRAY: &[M] = &[
         CREATE UNIQUE INDEX user_name_unique_idx ON users(username);
         ",
     ),
+    M::up(
+        "ALTER TABLE licenses RENAME TO licenses_legacy;
+        CREATE TABLE licenses (
+            issuer TEXT NOT NULL,
+            did TEXT NOT NULL,
+            token TEXT NOT NULL,
+            keys TEXT NOT NULL,
+            PRIMARY KEY (issuer, did)
+        );",
+    ),
 ];
 
-const COMMON_MIGRATIONS: Migrations = Migrations::from_slice(COMMON_MIGRATION_ARRAY);
+pub(in crate::core) const COMMON_MIGRATIONS: Migrations =
+    Migrations::from_slice(COMMON_MIGRATION_ARRAY);
 
 const CHATS_MIGRATION_ARRAY: &[M] = &[
     M::up(
@@ -307,6 +318,23 @@ mod tests {
     fn migrations_test() {
         assert!(COMMON_MIGRATIONS.validate().is_ok());
         assert!(CHATS_MIGRATIONS.validate().is_ok());
+    }
+
+    #[test]
+    fn old_activations_survive_without_granting_access() -> Result<()> {
+        let mut db = Connection::open_in_memory()?;
+        COMMON_MIGRATIONS.to_version(&mut db, 6)?;
+        db.execute(
+            "INSERT INTO licenses VALUES ('old', 'active', 1, 'id', 1, 1)",
+            [],
+        )?;
+        COMMON_MIGRATIONS.to_latest(&mut db)?;
+        let id: String = db.query_one("SELECT activation_id FROM licenses_legacy", [], |r| {
+            r.get(0)
+        })?;
+        assert_eq!(id, "id");
+        assert!(!db.prepare("SELECT 1 FROM licenses")?.exists([])?);
+        Ok(())
     }
 
     #[test]
