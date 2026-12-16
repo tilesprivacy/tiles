@@ -1,0 +1,19 @@
+info:
+  name: refresh
+  type: http
+  seq: 3
+
+http:
+  method: POST
+  url: "{{tilekit_base_url}}/license/refresh"
+  body:
+    type: json
+    data: "{}"
+  auth: inherit
+
+settings:
+  encodeUrl: true
+  timeout: 0
+  followRedirects: false
+  maxRedirects: 5
+  forwardAuthorizationHeader: false

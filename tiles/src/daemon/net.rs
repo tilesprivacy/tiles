@@ -28,14 +28,16 @@ use axum::{
 };
 use axum_macros::debug_handler;
 use futures_util::StreamExt;
-use iroh::Endpoint;
+use iroh::{Endpoint, RelayConfig, RelayMode, endpoint::default_relay_mode};
 use iroh_blobs::store::mem::MemStore;
 use iroh_gossip::Gossip;
 use serde::{Deserialize, Serialize};
+use tiles_license_core::token::Claims;
 use tokio::sync::mpsc::{self, Sender};
 use tokio_rusqlite::rusqlite::Connection;
 use tokio_stream::wrappers::ReceiverStream;
 use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
 
 pub const API_TIMEOUT: u16 = 30;
 #[derive(Debug, Clone)]
@@ -43,6 +45,7 @@ pub struct NetworkState {
     pub is_endpoint_running: bool,
     pub main_network_sender: tokio::sync::mpsc::Sender<NetworkApiEvent>,
     pub endpoint: Endpoint,
+    license_id: Option<Uuid>,
     pub gossip: Gossip,
     pub blob_mem_store: MemStore,
     pub remote_inference: Arc<RemoteInference>,
@@ -132,15 +135,7 @@ pub fn network_router() -> Router<Arc<AppState>> {
 /// Starts a p2p iroh endpoint and creates a gossip network for the device over which all the message based communication btw peers happen
 #[debug_handler]
 async fn start_network(State(state): State<Arc<AppState>>) -> Result<impl IntoResponse, AppError> {
-    let user_db_conn = get_db_conn(&crate::core::storage::db::DBTYPE::COMMON)
-        .map_err(|e| AppError::NotFound(e.to_string()))?;
-    do_start_network(state, user_db_conn).await
-}
-
-async fn do_start_network(
-    state: Arc<AppState>,
-    db_conn: Connection,
-) -> Result<impl IntoResponse, AppError> {
+    let _ = super::license::client(&state).await;
     let mut network_state = state.network_state.write().await;
     if let Some(net_state) = network_state.as_ref()
         && net_state.is_endpoint_running
@@ -151,8 +146,29 @@ async fn do_start_network(
         }));
     }
 
-    let user = get_current_user(&db_conn).map_err(|e| AppError::NotFound(e.to_string()))?;
-    let endpoint = create_endpoint(&user)
+    let relay = super::license::relay(&state).await;
+    *network_state = Some(start(&state, relay).await?);
+    Ok(ApiResponse::success(SimpleResponse {
+        message: "Started Tiles Network successfully".to_string(),
+    }))
+}
+
+async fn start(
+    state: &AppState,
+    relay: Option<(RelayConfig, Claims)>,
+) -> Result<NetworkState, AppError> {
+    let db = state.async_db_conn.read().await.common.clone();
+    let user = db
+        .call(|db| get_current_user(db))
+        .await
+        .map_err(|err| AppError::NotFound(err.to_string()))?;
+    let (mode, license_id) = match relay {
+        Some((config, claims)) if claims.sub == user.user_id => {
+            (RelayMode::Custom(config.into()), Some(claims.jti))
+        }
+        _ => (default_relay_mode(), None),
+    };
+    let endpoint = create_endpoint(&user, mode)
         .await
         .map_err(|e| AppError::CannotProcess(e.to_string()))?;
 
@@ -162,12 +178,10 @@ async fn do_start_network(
     let handle = tokio::spawn(core_network::start_network(
         user,
         endpoint.clone(),
-        api_resp_sendx.clone(),
+        api_resp_sendx,
         Arc::clone(&remote_inference),
     ));
 
-    // waiting for the confrimation from the above process that network has
-    // been started
     match tokio::time::timeout(
         Duration::from_secs(API_TIMEOUT as u64),
         api_resp_recvx.recv(),
@@ -175,18 +189,15 @@ async fn do_start_network(
     .await
     {
         Ok(Some(NetworkApiEvent::NetworkStarted((gossip, main_network_sender, mem_store)))) => {
-            *network_state = Some(NetworkState {
+            Ok(NetworkState {
                 is_endpoint_running: true,
                 main_network_sender,
-                endpoint: endpoint.clone(),
+                endpoint,
+                license_id,
                 gossip,
                 blob_mem_store: mem_store,
-                remote_inference: remote_inference.clone(),
-            });
-
-            Ok(ApiResponse::success(SimpleResponse {
-                message: "Started Tiles Network successfully".to_string(),
-            }))
+                remote_inference,
+            })
         }
         Ok(Some(_) | None) => {
             handle.abort();
@@ -202,6 +213,32 @@ async fn do_start_network(
     }
 }
 
+async fn stop(network: &mut NetworkState) {
+    network.is_endpoint_running = false;
+    let _ = network
+        .main_network_sender
+        .send(NetworkApiEvent::StopNetwork)
+        .await;
+}
+
+pub(super) async fn update_relay(
+    state: &AppState,
+    relay: Option<(RelayConfig, Claims)>,
+) -> Result<(), AppError> {
+    let mut slot = state.network_state.write().await;
+    let Some(network) = slot.as_mut() else {
+        return Ok(());
+    };
+    if !network.is_endpoint_running || network.license_id == relay.as_ref().map(|(_, c)| c.jti) {
+        return Ok(());
+    }
+    // iroh 1.7 copies the token when the relay actor starts
+    stop(network).await;
+    network.endpoint.close().await;
+    *network = start(state, relay).await?;
+    Ok(())
+}
+
 /// Stops the tiles network that is running in background
 #[debug_handler]
 async fn stop_network(State(state): State<Arc<AppState>>) -> Result<impl IntoResponse, AppError> {
@@ -210,11 +247,7 @@ async fn stop_network(State(state): State<Arc<AppState>>) -> Result<impl IntoRes
     if let Some(net_state) = network_state.as_mut()
         && net_state.is_endpoint_running
     {
-        let _ = net_state
-            .main_network_sender
-            .send(NetworkApiEvent::StopNetwork)
-            .await;
-        net_state.is_endpoint_running = false;
+        stop(net_state).await;
         log::info!("Stopped the network ");
 
         return Ok(ApiResponse::success(SimpleResponse {
@@ -628,7 +661,7 @@ pub(crate) async fn start_network_on_boot(state: Arc<AppState>) {
 mod tests {
     use super::*;
     use crate::core::account::create_identity;
-    use crate::core::account::local::{create_dummy_user, tests::setup_db_conn_v2};
+    use crate::core::account::local::create_dummy_user;
     use crate::utils::config::get_app_name;
     use axum::{body::Body, http::Request};
     use http_body_util::BodyExt;
@@ -636,59 +669,70 @@ mod tests {
     use serde_json::json;
     use tower::ServiceExt;
 
-    async fn create_network_test_user(conn: &Connection) {
-        keyring_core::set_default_store(keyring_core::sample::Store::new().unwrap());
+    async fn started_network() -> Arc<AppState> {
+        static KEYRING: std::sync::Once = std::sync::Once::new();
+        KEYRING.call_once(|| {
+            keyring_core::set_default_store(keyring_core::sample::Store::new().unwrap())
+        });
         let did = create_identity(&get_app_name()).await.unwrap();
-        create_dummy_user(conn, Some(did));
+        let state = Arc::new(AppState::for_tests());
+        state
+            .async_db_conn
+            .read()
+            .await
+            .common
+            .call(move |db| {
+                create_dummy_user(db, Some(did));
+                Ok::<_, anyhow::Error>(())
+            })
+            .await
+            .unwrap();
+        let res = start_network(State(state.clone()))
+            .await
+            .unwrap()
+            .into_response();
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = res.into_body().collect().await.unwrap().to_bytes();
+        assert!(
+            std::str::from_utf8(&body)
+                .unwrap()
+                .contains("Started Tiles Network successfully")
+        );
+        state
     }
 
     #[tokio::test]
-    async fn test_starting_network() {
-        let db_conn = setup_db_conn_v2();
-        create_network_test_user(&db_conn.common).await;
-        let shared_state = Arc::new(AppState::for_tests());
-        let res = do_start_network(shared_state.clone(), db_conn.common)
+    async fn only_a_change_of_credentials_restarts_the_endpoint() {
+        let state = started_network().await;
+        let old = state
+            .network_state
+            .read()
             .await
-            .unwrap();
-        let res_into = res.into_response();
-        assert_eq!(res_into.status(), StatusCode::OK);
-        let body_bytes = res_into.into_body().collect().await.unwrap().to_bytes();
-        let body = String::from_utf8(body_bytes.to_vec()).unwrap();
-        assert!(body.contains("Started Tiles Network successfully"));
-        assert!(
-            shared_state
-                .network_state
-                .read()
-                .await
-                .clone()
-                .unwrap()
-                .is_endpoint_running
-        )
+            .as_ref()
+            .unwrap()
+            .endpoint
+            .clone();
+        update_relay(&state, None).await.unwrap();
+        assert!(!old.is_closed());
+        {
+            let mut slot = state.network_state.write().await;
+            let network = slot.as_mut().unwrap();
+            assert!(network.is_endpoint_running);
+            assert!(network.license_id.is_none());
+            network.license_id = Some(Uuid::now_v7());
+        }
+        update_relay(&state, None).await.unwrap();
+        assert!(old.is_closed());
+        let slot = state.network_state.read().await;
+        let network = slot.as_ref().unwrap();
+        assert!(network.is_endpoint_running);
+        assert!(network.license_id.is_none());
+        assert!(!network.endpoint.is_closed());
     }
 
     #[tokio::test]
     async fn test_stopping_network() {
-        let db_conn = setup_db_conn_v2();
-        create_network_test_user(&db_conn.common).await;
-        let shared_state = Arc::new(AppState::for_tests());
-        let res = do_start_network(shared_state.clone(), db_conn.common)
-            .await
-            .unwrap();
-        let res_into = res.into_response();
-        assert_eq!(res_into.status(), StatusCode::OK);
-        let body_bytes = res_into.into_body().collect().await.unwrap().to_bytes();
-        let body = String::from_utf8(body_bytes.to_vec()).unwrap();
-        assert!(body.contains("Started Tiles Network successfully"));
-        assert!(
-            shared_state
-                .network_state
-                .read()
-                .await
-                .clone()
-                .unwrap()
-                .is_endpoint_running
-        );
-
+        let shared_state = started_network().await;
         let body = json!({}).to_string();
         let agent_app = network_router();
         let response = agent_app
@@ -708,15 +752,13 @@ mod tests {
         let body_bytes = res_into.into_body().collect().await.unwrap().to_bytes();
         let body = String::from_utf8(body_bytes.to_vec()).unwrap();
         assert!(body.contains("Stopped Tiles network successfully"));
-        assert!(
-            !shared_state
-                .network_state
-                .read()
-                .await
-                .clone()
-                .unwrap()
-                .is_endpoint_running
-        );
+        {
+            let mut slot = shared_state.network_state.write().await;
+            slot.as_mut().unwrap().license_id = Some(Uuid::now_v7());
+        }
+        update_relay(&shared_state, None).await.unwrap();
+        let slot = shared_state.network_state.read().await;
+        assert!(!slot.as_ref().unwrap().is_endpoint_running);
     }
 
     #[tokio::test]
@@ -746,15 +788,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_network_status_api() {
-        let db_conn = setup_db_conn_v2();
-        create_network_test_user(&db_conn.common).await;
-        let shared_state = Arc::new(AppState::for_tests());
-        let res = do_start_network(shared_state.clone(), db_conn.common)
-            .await
-            .unwrap();
-        let res_into = res.into_response();
-        assert_eq!(res_into.status(), StatusCode::OK);
-
+        let shared_state = started_network().await;
         let body = json!({}).to_string();
         let agent_app = network_router();
         let response = agent_app
@@ -779,12 +813,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_remote_inference_share_lifecycle() {
-        let db_conn = setup_db_conn_v2();
-        create_network_test_user(&db_conn.common).await;
-        let state = Arc::new(AppState::for_tests());
-        do_start_network(state.clone(), db_conn.common)
-            .await
-            .unwrap();
+        let state = started_network().await;
         let app = network_router().with_state(state.clone());
 
         let share = share_remote_inference_ready(

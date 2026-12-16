@@ -176,11 +176,11 @@ async fn set_data_path(
         })?;
     }
 
-    // Updating the appstate conns
-    *state.async_db_conn.write().await = DbconnAsync {
-        chat: db_conn.chat.into(),
-        common: db_conn.common.into(),
-    };
+    let db = DbconnAsync::from(db_conn);
+    let license = super::license::open(&db.common).await.ok();
+    let mut current = state.async_db_conn.write().await;
+    *current = db;
+    state.license.send_replace(license);
     Ok(ApiResponse::success(
         json!({ "path": path, "message": message }),
     ))

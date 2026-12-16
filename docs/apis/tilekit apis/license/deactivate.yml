@@ -1,0 +1,19 @@
+info:
+  name: deactivate
+  type: http
+  seq: 4
+
+http:
+  method: POST
+  url: "{{tilekit_base_url}}/license/deactivate"
+  body:
+    type: json
+    data: "{}"
+  auth: inherit
+
+settings:
+  encodeUrl: true
+  timeout: 0
+  followRedirects: false
+  maxRedirects: 5
+  forwardAuthorizationHeader: false
