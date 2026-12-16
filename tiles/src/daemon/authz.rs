@@ -17,7 +17,7 @@ use crate::{
         account::{
             authz::{
                 TokenCreateRequest,
-                token::{SameDidDelegation, TokenQueryOptions, TokenType, fetch_tokens},
+                token::{SameDidDelegation, Token, TokenQueryOptions, TokenType, fetch_tokens},
             },
             local::{self, UserQueryOptions, fetch_users, get_current_user, update_user},
         },
@@ -46,6 +46,11 @@ pub struct FetchTokenParams {
 }
 
 #[derive(Deserialize, Serialize)]
+pub struct InspectTokenParams {
+    delegated_token: String,
+}
+
+#[derive(Deserialize, Serialize)]
 pub struct UpdatePeerParams {
     pub user_did: String,
     pub username: Option<String>,
@@ -55,6 +60,7 @@ pub fn authz_router() -> Router<Arc<AppState>> {
     Router::new()
         .route("/v1/tilekit/authz/create-token", post(create_token))
         .route("/v1/tilekit/authz/add-token", post(add_token))
+        .route("/v1/tilekit/authz/inspect-token", post(inspect_token))
         .route("/v1/tilekit/authz/token-info", post(fetch_token_info))
         .route(
             "/v1/tilekit/peers/list-linked-devices",
@@ -108,6 +114,15 @@ pub async fn add_token(
     .map_err(|e| AppError::CannotProcess(e.to_string()))?;
 
     Ok(ApiResponse::success(token))
+}
+
+#[debug_handler]
+pub async fn inspect_token(
+    ApiJson(params): ApiJson<InspectTokenParams>,
+) -> Result<impl IntoResponse, AppError> {
+    let delegations = Token::inspect_delegation_chain(&params.delegated_token)
+        .map_err(|e| AppError::BadRequest(e.to_string()))?;
+    Ok(ApiResponse::success(delegations))
 }
 
 #[debug_handler]

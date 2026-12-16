@@ -220,10 +220,6 @@ pub mod tests {
             Ok(self.tmp_path.clone())
         }
     }
-    fn use_sample_keyring_store() -> Result<()> {
-        keyring_core::set_default_store(keyring_core::sample::Store::new()?);
-        Ok(())
-    }
     #[test]
     fn test_account_status() {
         let res = get_account_status(MockProvider {
@@ -239,7 +235,6 @@ pub mod tests {
     }
     #[tokio::test]
     async fn test_create_account() {
-        use_sample_keyring_store().unwrap();
         let tmp_dir = tempdir().unwrap();
         let mock_provider = MockProvider {
             tmp_path: tmp_dir.path().to_path_buf(),
