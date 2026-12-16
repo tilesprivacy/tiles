@@ -319,6 +319,7 @@ fn tilekit_router() -> Router<Arc<AppState>> {
         .merge(authz_router())
         .merge(network_router())
         .route("/v1/tilekit/ui", get(web::ui_state))
+        .route("/v1/tilekit/version", get(version))
 }
 
 const LOCAL_HOSTS: [&str; 3] = ["127.0.0.1", "localhost", "[::1]"];
@@ -386,6 +387,10 @@ pub async fn daemon_api() -> Result<DaemonApi> {
 }
 async fn root(State(state): State<Arc<AppState>>) -> String {
     state.vsn.clone()
+}
+
+async fn version(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    ApiResponse::success(json!({ "version": state.vsn }))
 }
 
 async fn no_route(uri: Uri) -> AppError {
