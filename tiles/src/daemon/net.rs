@@ -524,9 +524,7 @@ async fn create_share_token(share_params: ShareRemoteInferenceParams) -> Result<
         )
         .await
         .map_err(|err| AppError::CannotProcess(err.to_string()))?;
-        Ok(token
-            .encode_delegation_chain()
-            .map_err(|err| AppError::CannotProcess(err.to_string()))?)
+        Ok(token.token)
     } else {
         Ok("".to_owned())
     }
@@ -639,6 +637,7 @@ mod tests {
     use tower::ServiceExt;
 
     async fn create_network_test_user(conn: &Connection) {
+        keyring_core::set_default_store(keyring_core::sample::Store::new().unwrap());
         let did = create_identity(&get_app_name()).await.unwrap();
         create_dummy_user(conn, Some(did));
     }

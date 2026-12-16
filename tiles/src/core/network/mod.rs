@@ -37,7 +37,7 @@ use crate::{
                 capability::Capability,
                 token::{
                     POWERLINE_EXPIRATION_SECS, Token, TokenType, add_token,
-                    create_invocation_token, create_token, fetch_current_device_linked_token,
+                    create_auth_invocation_token, create_invocation_token, create_token,
                     fetch_delegated_tokens, parse_invocation_token, verify_invocation,
                 },
             },
@@ -570,7 +570,8 @@ async fn handle_sync_events(
 
 async fn verify_invocation_token(auth_token: &str, msg: &NetworkMessage) -> Result<TimeRange> {
     let invocation = parse_invocation_token(auth_token)?;
-    if invocation.issuer().as_str() != msg.from_did || invocation.subject().as_str() != msg.to_did {
+    if invocation.issuer().as_str() != msg.from_did || invocation.audience().as_str() != msg.to_did
+    {
         return Err(anyhow!("Invocation token not belong to sender"));
     }
     verify_invocation(invocation, get_db_conn(&DBTYPE::COMMON)?.into()).await
@@ -583,7 +584,6 @@ pub async fn create_endpoint(user: &account::local::User) -> Result<Endpoint> {
         &user.user_id,
         user.username.as_ref().unwrap_or(&user.user_id),
     );
-
     let secret_key = get_app_secret_key(&user.user_id)?;
     let endpoint = Endpoint::builder(presets::N0)
         .user_data_for_address_lookup(UserData::try_from(usr_data.to_string())?)
@@ -591,7 +591,6 @@ pub async fn create_endpoint(user: &account::local::User) -> Result<Endpoint> {
         .bind()
         .await
         .map_err(<BindError as Into<anyhow::Error>>::into)?;
-
     if tokio::time::timeout(Duration::from_secs(API_TIMEOUT as u64), endpoint.online())
         .await
         .is_err()
@@ -687,7 +686,7 @@ pub async fn initiate_device_linking(link_token: &str, gossip: Gossip) -> Result
     let user = get_current_user(&conn)?;
 
     let delegation_token = Token::parse_ucan_delegation(link_token)?;
-    let issuer_did = delegation_token.get_subject_did()?;
+
     let delegated_tokens =
         fetch_delegated_tokens(&delegation_token.aud_did, &conn, Some(TokenType::Linked))?;
 
@@ -714,12 +713,12 @@ pub async fn initiate_device_linking(link_token: &str, gossip: Gossip) -> Result
 
     // create invocation token
     let invocation_token =
-        create_invocation_token(delegation_token, async_conn, Capability::All).await?;
+        create_invocation_token(vec![link_token], async_conn, Capability::All).await?;
 
-    let device_link_topic = format!("tiles:{}", issuer_did);
+    let device_link_topic = format!("tiles:{}", delegation_token.did);
     let device_link_topic_id = create_topic_id(&device_link_topic);
 
-    let issuer_pub_key = get_public_key_from_did(&issuer_did)?;
+    let issuer_pub_key = get_public_key_from_did(&delegation_token.did)?;
 
     let issuer_endpoint_id = PublicKey::from_bytes(&issuer_pub_key)?;
     info!("issuer endpoint id {:?}", issuer_endpoint_id);
@@ -757,11 +756,11 @@ pub async fn initiate_device_linking(link_token: &str, gossip: Gossip) -> Result
                 true,
                 MessageBody::LinkRequest {
                     auth_token: invocation_token,
-                    peer_delegation_token: peer_delegation_token.encode_delegation_chain()?,
+                    peer_delegation_token: peer_delegation_token.token,
                     nickname: user.username.clone(),
                 },
                 NetworkMessageType::Link,
-                issuer_did,
+                delegation_token.did.to_string(),
             );
             let link_req_msg = SignedNetworkMessage::sign(link_req_msg)?;
             gossip_network_sender
@@ -820,8 +819,6 @@ pub async fn sync(
         }
     };
 
-    let token = fetch_current_device_linked_token(&common_conn, did)?;
-
     match selector {
         DeviceLinkSelector::Error(reason) => Err(anyhow!(reason)),
         DeviceLinkSelector::Joined(gossip_topic) => {
@@ -829,7 +826,7 @@ pub async fn sync(
             let (caller_sender, mut caller_recv) = mpsc::channel::<NetworkApiEvent>(10);
 
             let invocation_token =
-                create_invocation_token(token, common_conn.into(), Capability::All).await?;
+                create_auth_invocation_token(did, common_conn.into(), Capability::All).await?;
 
             let chat_conn = get_db_conn(&DBTYPE::CHAT)?;
             let last_chat_counter = get_last_row_counter(&chat_conn, did)?;
@@ -1091,10 +1088,9 @@ async fn on_sync_start_event(
             fetch_last_row_counter(&sender_did, &sync_db_channel_sender).await?;
 
         let common_conn = get_db_conn(&DBTYPE::COMMON)?;
-
-        let token = fetch_current_device_linked_token(&common_conn, &msg.from_did)?;
         let invocation_token =
-            create_invocation_token(token, common_conn.into(), Capability::All).await?;
+            create_auth_invocation_token(&msg.from_did, common_conn.into(), Capability::All)
+                .await?;
         let delta_info = NetworkMessage::new(
             &sync_helpers.user,
             msg.is_online,
@@ -1188,9 +1184,8 @@ async fn handle_sync_rejection_by_listener(
 ) -> Result<GossipLoopCode> {
     log::error!("{}", err);
     let common_conn = get_db_conn(&DBTYPE::COMMON)?;
-    let token = fetch_current_device_linked_token(&common_conn, &msg.from_did)?;
     let invocation_token =
-        create_invocation_token(token, common_conn.into(), Capability::All).await?;
+        create_auth_invocation_token(&msg.from_did, common_conn.into(), Capability::All).await?;
 
     let session_id =
         get_sync_session_id(msg).ok_or_else(|| anyhow!("Failed to get sync session_id"))?;
@@ -1307,9 +1302,9 @@ async fn on_sync_send_delta_info(
         recvx.await??;
         info!("Diff applied successfully");
         let common_conn = get_db_conn(&DBTYPE::COMMON)?;
-        let token = fetch_current_device_linked_token(&common_conn, &msg.from_did)?;
         let invocation_token =
-            create_invocation_token(token, common_conn.into(), Capability::All).await?;
+            create_auth_invocation_token(&msg.from_did, common_conn.into(), Capability::All)
+                .await?;
         // last_row_counter None means its end of sync relay
         if let Some(row_counter) = last_row_counter {
             // This block will be run by the initiator side

@@ -28,17 +28,6 @@ fn keyring_entry(app: &str, key: &str) -> Result<Entry> {
     Ok(Entry::new(app, key)?)
 }
 
-#[cfg(test)]
-fn ensure_keyring_store() -> Result<()> {
-    // Replacing the process-wide store would discard credentials used by parallel tests.
-    static INIT: std::sync::Once = std::sync::Once::new();
-    INIT.call_once(|| {
-        keyring_core::set_default_store(keyring_core::sample::Store::new().unwrap());
-    });
-    Ok(())
-}
-
-#[cfg(not(test))]
 fn ensure_keyring_store() -> Result<()> {
     if keyring_core::get_default_store().is_some() {
         return Ok(());
@@ -220,8 +209,14 @@ pub fn get_random_bytes_32() -> Result<[u8; 32]> {
 mod tests {
     use super::*;
 
+    fn use_sample_keyring_store() -> Result<()> {
+        keyring_core::set_default_store(keyring_core::sample::Store::new()?);
+        Ok(())
+    }
+
     #[tokio::test]
     async fn test_create_success() -> Result<()> {
+        use_sample_keyring_store()?;
         let did = create_identity("tiles").await?;
         assert!(did.starts_with("did:key"));
         Ok(())
@@ -245,6 +240,7 @@ mod tests {
 
     #[test]
     fn test_corrupt_keyring_secret_returns_error() -> Result<()> {
+        use_sample_keyring_store()?;
         let entry = keyring_entry("tiles_corrupt_test", "did:key:corrupt")?;
         entry.set_secret(&[1u8; 16])?;
 

@@ -355,7 +355,7 @@ pub fn save_peer_account_db(db_conn: &Connection, user_id: &str, nickname: &str)
 
 pub fn fetch_token_by_cid(cid: &str, conn: &Connection) -> Result<Option<Token>> {
     let fetch_resp = conn.query_row(
-        "SELECT id, did, token, cid, created_at, updated_at, type, aud_did, nickname, delegation_chain FROM tokens WHERE cid= ?1",
+        "SELECT id, did, token, cid, created_at, updated_at, type, aud_did, nickname FROM tokens WHERE cid= ?1",
         [cid],
         |row| {
             Ok(Token {
@@ -368,7 +368,6 @@ pub fn fetch_token_by_cid(cid: &str, conn: &Connection) -> Result<Option<Token>>
                 r#type: row.get(6)?,
                 aud_did: row.get(7)?,
                 nickname: row.get(8)?,
-                delegation_chain: row.get(9)?,
             })
         },
     );
@@ -654,6 +653,11 @@ pub mod tests {
     use tokio_rusqlite::rusqlite::Connection;
     use toml::Table;
 
+    fn use_sample_keyring_store() -> Result<()> {
+        keyring_core::set_default_store(keyring_core::sample::Store::new()?);
+        Ok(())
+    }
+
     #[test]
     fn test_get_root_user_details_empty_id() -> Result<()> {
         let config: Table = toml::from_str(
@@ -704,6 +708,7 @@ pub mod tests {
 
     #[tokio::test]
     async fn test_create_root_account_new() -> Result<()> {
+        use_sample_keyring_store()?;
         let config: Table = toml::from_str(
             r#"
                 [root-user]
@@ -732,6 +737,7 @@ pub mod tests {
 
     #[tokio::test]
     async fn test_create_root_account_new_w_nickname() -> Result<()> {
+        use_sample_keyring_store()?;
         let config: Table = toml::from_str(
             r#"
                 [root-user]
@@ -892,8 +898,7 @@ pub mod tests {
             updated_at INTEGER NOT NULL,
             type TEXT NOT NULL,
             aud_did TEXT,
-            nickname TEXT,
-            delegation_chain BLOB
+            nickname TEXT
         );",
             [],
         )
@@ -904,8 +909,6 @@ pub mod tests {
             [],
         )
         .unwrap();
-        conn.execute("CREATE UNIQUE INDEX tokens_cid_unique ON tokens(cid);", [])
-            .unwrap();
         conn.execute(
             "CREATE UNIQUE INDEX user_id_unique_idx ON users(user_id);",
             [],
