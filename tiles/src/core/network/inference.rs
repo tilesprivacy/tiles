@@ -7,7 +7,7 @@ use axum::response::sse::Event;
 use dialog_ucan::time::TimeRange;
 use futures_util::TryFutureExt;
 use iroh::{
-    Endpoint, PublicKey,
+    Endpoint, EndpointId, PublicKey,
     endpoint::{Connection, ConnectionError, RecvStream, SendStream},
     protocol::{AcceptError, ProtocolHandler},
 };
@@ -33,8 +33,8 @@ use crate::{
             authz::{
                 capability::{Capability, RemoteInferenceCaps, RemoteInferenceCapsCommand},
                 token::{
-                    Token, add_token, create_invocation_token, fetch_current_device_linked_token,
-                    parse_invocation_token, verify_invocation,
+                    Token, add_token, create_auth_invocation_token, parse_invocation_token,
+                    verify_invocation,
                 },
             },
             get_did_from_public_key, get_public_key_from_did,
@@ -253,25 +253,19 @@ pub async fn connect(
         "Failed to open the common database",
     )
     .await?;
+    let (endpoint_id, subject_did) = process_connect_params(conn_params, common_db.clone())
+        .or_else(|err| async {
+            handle_inference_error(
+                &event_sender,
+                "Failed to process connect params",
+                &err.to_string(),
+            )
+            .await;
+            Err(err)
+        })
+        .await?;
 
-    let process_params_result = async {
-        let token = process_connect_params(conn_params, common_db.clone()).await?;
-
-        let subject_did = token.get_subject_did()?;
-        let issuer_pub_key = get_public_key_from_did(&subject_did)?;
-        let endpoint_id = PublicKey::from_bytes(&issuer_pub_key)?;
-        Ok::<_, anyhow::Error>((endpoint_id, token))
-    }
-    .await;
-
-    let (endpoint_id, token) = report_connect_error(
-        process_params_result,
-        &event_sender,
-        "Failed to process the connect params",
-    )
-    .await?;
-
-    let invocation_token = get_invocation_token(token, common_db.clone())
+    let invocation_token = get_invocation_token(&subject_did, common_db.clone())
         .or_else(|err| async {
             handle_inference_error(
                 &event_sender,
@@ -606,29 +600,31 @@ async fn report_connect_error<T>(
 async fn process_connect_params(
     conn_params: ConnectRemoteInferenceParams,
     db_conn: tokio_rusqlite::Connection,
-) -> Result<Token> {
+) -> Result<(EndpointId, String)> {
     // try to parse it as a ucan token, if parse, add_token, then return DID
-
-    if let Ok(token) = Token::parse_ucan_delegation(&conn_params.connect_param) {
+    let did = if let Ok(token) = Token::parse_ucan_delegation(&conn_params.connect_param) {
         let nickname = token.nickname.as_deref();
-        add_token(&conn_params.connect_param, db_conn.clone(), nickname).await
+        add_token(&token.token, db_conn.clone(), nickname).await?;
+        token.did
     } else {
-        let did = db_conn
+        db_conn
             .call(|conn| get_did_from_device_handle(conn_params.connect_param, conn))
             .await
-            .map_err(call_error)?;
+            .map_err(call_error)?
+    };
 
-        let did_owned = did.to_string();
-        db_conn
-            .call(move |conn| fetch_current_device_linked_token(conn, &did_owned))
-            .await
-            .map_err(call_error)
-    }
+    let issuer_pub_key = get_public_key_from_did(&did)?;
+
+    let issuer_endpoint_id = PublicKey::from_bytes(&issuer_pub_key)?;
+    Ok((issuer_endpoint_id, did))
 }
 
-async fn get_invocation_token(token: Token, db_conn: tokio_rusqlite::Connection) -> Result<String> {
-    create_invocation_token(
-        token,
+async fn get_invocation_token(
+    sub_did: &str,
+    db_conn: tokio_rusqlite::Connection,
+) -> Result<String> {
+    create_auth_invocation_token(
+        sub_did,
         db_conn,
         Capability::RemoteInference(RemoteInferenceCaps {
             command: RemoteInferenceCapsCommand::Use,
@@ -703,11 +699,8 @@ mod tests {
     use crate::core::account::local::{create_dummy_user, tests::setup_db_conn_v2};
     use axum::response::{IntoResponse, Sse};
     use dialog_credentials::Ed25519Signer;
-    use dialog_ucan::{
-        Container, DelegationBuilder, DelegationChain, Invocation, InvocationBuilder,
-        InvocationChain, Tag, subject::Subject,
-    };
-    use dialog_varsig::{AnySignature, Did, eddsa::Ed25519Signature};
+    use dialog_ucan::{DelegationBuilder, InvocationBuilder, subject::Subject};
+    use dialog_varsig::{Did, eddsa::Ed25519Signature};
     use http_body_util::BodyExt;
     use std::convert::Infallible;
     use std::str::FromStr;
@@ -781,14 +774,11 @@ mod tests {
             .command(delegation_command)
             .try_build()
             .await?;
-        let delegation_chain =
-            DelegationChain::from_delegation_bytes(vec![delegation.encoded().to_vec()])?;
         if store_proof {
-            let encoded =
-                String::from_utf8(Container::from(&delegation_chain).encode(Tag::Base64)?)?;
+            let encoded = data_encoding::BASE64.encode(delegation.encoded());
             let token = Token::parse_ucan_delegation(&encoded)?;
             db.common.execute(
-                "INSERT INTO tokens (id, did, token, cid, created_at, updated_at, type, aud_did, nickname, delegation_chain) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                "INSERT INTO tokens (id, did, token, cid, created_at, updated_at, type, aud_did, nickname) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
                 tokio_rusqlite::rusqlite::params![
                     token.id,
                     token.did,
@@ -799,7 +789,6 @@ mod tests {
                     token.r#type,
                     token.aud_did,
                     token.nickname,
-                    token.delegation_chain,
                 ],
             )?;
         }
@@ -817,11 +806,7 @@ mod tests {
             .proofs(vec![delegation.to_cid()])
             .try_build()
             .await?;
-        let invocation_any: Invocation<AnySignature> =
-            serde_ipld_dagcbor::from_slice(&serde_ipld_dagcbor::to_vec(&invocation)?)?;
-        let invocation_chain =
-            InvocationChain::new(invocation_any, delegation_chain.export().collect());
-        let encoded = String::from_utf8(Container::from(&invocation_chain).encode(Tag::Base64)?)?;
+        let encoded = data_encoding::BASE64.encode(&serde_ipld_dagcbor::to_vec(&invocation)?);
         let peer_id = PublicKey::from_bytes(&get_public_key_from_did(client_did.as_str())?)?;
         Ok((encoded, peer_id, db.common))
     }

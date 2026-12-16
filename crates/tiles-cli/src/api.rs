@@ -120,7 +120,7 @@ pub(crate) struct PeerDevice {
 
 #[derive(Deserialize)]
 struct CreatedToken {
-    delegation_chain: String,
+    token: String,
 }
 
 #[derive(Deserialize)]
@@ -485,7 +485,7 @@ impl DaemonApi {
             .await
             .context("Could not reach the Tiles daemon")?;
         let created: CreatedToken = response_data(res).await?;
-        Ok(created.delegation_chain)
+        Ok(created.token)
     }
 
     pub(crate) async fn add_link_token(
@@ -1578,7 +1578,7 @@ mod tests {
             })))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({
                 "status": "success",
-                "data": { "delegation_chain": "delegated-token", "cid": "bafy-token" }
+                "data": { "token": "delegated-token", "cid": "bafy-token" }
             })))
             .mount(&server)
             .await;
