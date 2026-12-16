@@ -121,7 +121,7 @@ const COMMON_MIGRATION_ARRAY: &[M] = &[
         ",
     ),
     M::up(
-        "ALTER TABLE licenses RENAME TO licenses_legacy;
+        "DROP TABLE licenses;
         CREATE TABLE licenses (
             issuer TEXT NOT NULL,
             did TEXT NOT NULL,
@@ -130,7 +130,17 @@ const COMMON_MIGRATION_ARRAY: &[M] = &[
             PRIMARY KEY (issuer, did)
         );",
     )
-    .down("DROP TABLE licenses; ALTER TABLE licenses_legacy RENAME TO licenses;"),
+    .down(
+        "DROP TABLE licenses;
+        CREATE TABLE licenses (
+            key TEXT PRIMARY KEY,
+            polar_status TEXT NOT NULL,
+            active INTEGER NOT NULL,
+            activation_id TEXT NOT NULL,
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL
+        );",
+    ),
     // keep the generation even when the grant is gone
     M::up(
         "CREATE TABLE license_generations (
@@ -332,7 +342,7 @@ mod tests {
     }
 
     #[test]
-    fn old_activations_survive_without_granting_access() -> Result<()> {
+    fn license_rollback_recreates_an_empty_table() -> Result<()> {
         let mut db = Connection::open_in_memory()?;
         COMMON_MIGRATIONS.to_version(&mut db, 6)?;
         db.execute(
@@ -340,10 +350,7 @@ mod tests {
             [],
         )?;
         COMMON_MIGRATIONS.to_latest(&mut db)?;
-        let id: String = db.query_one("SELECT activation_id FROM licenses_legacy", [], |r| {
-            r.get(0)
-        })?;
-        assert_eq!(id, "id");
+        assert!(!db.table_exists(None, "licenses_legacy")?);
         assert!(!db.prepare("SELECT 1 FROM licenses")?.exists([])?);
 
         db.execute_batch(
@@ -358,7 +365,7 @@ mod tests {
                 .exists([])?
         );
         assert!(
-            db.prepare("SELECT 1 FROM licenses WHERE activation_id = 'id'")?
+            !db.prepare("SELECT activation_id FROM licenses")?
                 .exists([])?
         );
         COMMON_MIGRATIONS.to_latest(&mut db)?;

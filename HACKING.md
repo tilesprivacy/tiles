@@ -127,15 +127,22 @@ WAL files. Open `common_v2.db` with SQLCipher and the existing key. Leave
 `chats_v2.db` alone.
 
 Run `PRAGMA user_version;` first. **Proceed only for version 7 or 8.**
-The transaction restores the legacy activation table and preserves unrelated
-writes made since the upgrade. It discards cached grants and their generations.
+The transaction recreates the empty version 6 licenses table and preserves
+unrelated writes. It discards cached grants and their generations.
 Run each statement in order. On any error, issue `ROLLBACK;` and stop.
 
 ```sql
 BEGIN IMMEDIATE;
 DROP TABLE IF EXISTS license_generations;
 DROP TABLE licenses;
-ALTER TABLE licenses_legacy RENAME TO licenses;
+CREATE TABLE licenses (
+    key TEXT PRIMARY KEY,
+    polar_status TEXT NOT NULL,
+    active INTEGER NOT NULL,
+    activation_id TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
 PRAGMA user_version = 6;
 COMMIT;
 ```
