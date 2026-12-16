@@ -1,3 +1,5 @@
+mod plans;
+
 use std::{sync::Arc, time::Duration};
 
 use axum::{
@@ -39,6 +41,7 @@ const RELAY: &str = if cfg!(any(debug_assertions, test)) {
 
 pub(super) fn router() -> Router<Arc<AppState>> {
     Router::new()
+        .route("/v1/tilekit/license/plans", get(plans::get))
         .route("/v1/tilekit/license/activate", post(activate))
         .route("/v1/tilekit/license/refresh", post(refresh))
         .route("/v1/tilekit/license/deactivate", post(deactivate))
