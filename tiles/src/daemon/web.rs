@@ -316,6 +316,15 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_ui_can_read_the_daemon_version() {
+        let ui = UiFolder::new();
+        let res = call(&ui, "GET", "/v1/tilekit/version", None).await;
+        assert_eq!(res.status(), StatusCode::OK);
+        let body: Value = serde_json::from_str(&text(res).await).unwrap();
+        assert_eq!(body["data"]["version"], env!("CARGO_PKG_VERSION"));
+    }
+
+    #[tokio::test]
     async fn root_routes_are_not_on_the_ui_port() {
         let ui = UiFolder::new();
         // a POST to /shutdown reaches the files, which only take GET and HEAD
