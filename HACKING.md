@@ -118,6 +118,32 @@ Open two terminal windows:
 
 > **Tip:** Refer to the `justfile` for additional common commands and automation. For troubleshooting, see [CONTRIBUTING.md](CONTRIBUTING.md) and open an issue if you need help.
 
+### Rolling the common database back to version 6
+
+**A binary downgrade leaves the database alone.** The old migrator will
+promptly tell you the database is too damn new. Stop every Tiles process
+and back up the current data directory, including the database key and any
+WAL files. Open `common_v2.db` with SQLCipher and the existing key. Leave
+`chats_v2.db` alone.
+
+Run `PRAGMA user_version;` first. **Proceed only for version 7 or 8.**
+The transaction restores the legacy activation table and preserves unrelated
+writes made since the upgrade. It discards cached grants and their generations.
+Run each statement in order. On any error, issue `ROLLBACK;` and stop.
+
+```sql
+BEGIN IMMEDIATE;
+DROP TABLE IF EXISTS license_generations;
+DROP TABLE licenses;
+ALTER TABLE licenses_legacy RENAME TO licenses;
+PRAGMA user_version = 6;
+COMMIT;
+```
+
+Verify that `PRAGMA user_version;` returns `6` and `PRAGMA integrity_check;`
+returns `ok` before starting the older binary. After upgrading again, refresh
+the grant with the same device identity or activate again.
+
 ## Building Tiles installer (Development)
 
 Install [venvstacks](https://github.com/lmstudio-ai/venvstacks?tab=readme-ov-file#installing) for portable py runtime

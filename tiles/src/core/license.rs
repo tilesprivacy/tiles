@@ -20,6 +20,8 @@ use tokio::sync::{Mutex, watch};
 use tokio_rusqlite::{Connection, rusqlite::OptionalExtension};
 use uuid::Uuid;
 
+use crate::core::storage::db::call_error;
+
 const STATUS: &str = "/v1/license/status";
 const DEACTIVATE: &str = "/v1/license/deactivate";
 const ACTIVATE: &str = "/v1/license/activate";
@@ -90,7 +92,12 @@ impl License {
         })
     }
 
-    async fn request<T: DeserializeOwned>(&self, path: &str, body: Option<Value>) -> Result<T> {
+    async fn request<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        body: Option<Value>,
+    ) -> Result<(T, i64)> {
+        let generation = self.generation().await?;
         let url = Url::parse(&format!("{}{path}", self.issuer))?;
         let bytes = body.map(|json| json.to_string());
         let digest = bytes.as_deref().map(|b| content_digest(b.as_bytes()));
@@ -136,7 +143,7 @@ impl License {
             .await?;
         let status = response.status();
         if status.is_success() {
-            return Ok(response.json().await?);
+            return Ok((response.json().await?, generation));
         }
 
         let retry_after = response
@@ -156,7 +163,7 @@ impl License {
             .iter()
             .any(|err| err.as_str() == code && err.status() == status)
         {
-            self.store(None).await?;
+            self.store(generation, None).await?;
         }
         Err(anyhow::Error::msg(WorkerError {
             status,
@@ -167,9 +174,9 @@ impl License {
 
     pub async fn status(&self) -> Result<Status> {
         let _guard = self.update.lock().await;
-        let status: Status = self.request(STATUS, None).await?;
+        let (status, generation) = self.request::<Status>(STATUS, None).await?;
         if status.status == "revoked" || !status.activated {
-            self.store(None).await?;
+            self.store(generation, None).await?;
         }
         Ok(status)
     }
@@ -182,12 +189,12 @@ impl License {
 
     pub async fn deactivate(&self) -> Result<()> {
         let _guard = self.update.lock().await;
-        let result: Value = self.request(DEACTIVATE, Some(json!({}))).await?;
+        let (result, generation) = self.request::<Value>(DEACTIVATE, Some(json!({}))).await?;
         ensure!(
             result["deactivated"] == true && result["device_did"] == self.did,
             "invalid deactivation response"
         );
-        self.store(None).await
+        self.store(generation, None).await
     }
 
     pub async fn refresh(&self) -> Result<Claims> {
@@ -196,14 +203,14 @@ impl License {
     }
 
     async fn issue(&self, path: &str, body: Value) -> Result<Claims> {
-        let Issued { token } = self.request(path, Some(body)).await?;
+        let (Issued { token }, generation) = self.request(path, Some(body)).await?;
         let (keys, claims) = self.verify_issued(&token).await?;
         // a stale refresh response would wake the timer again immediately
         ensure!(
             path != REFRESH || claims.iat.checked_add(REFRESH_AFTER)? > Timestamp::now(),
             "stale refresh response"
         );
-        self.store(Some((token, keys))).await?;
+        self.store(generation, Some((token, keys))).await?;
         Ok(claims)
     }
 
@@ -249,18 +256,46 @@ impl License {
             .transpose()
     }
 
-    async fn store(&self, grant: Option<(String, KeySet)>) -> Result<()> {
+    async fn generation(&self) -> Result<i64> {
         let (issuer, did) = (self.issuer.clone(), self.did.clone());
-        self.db.call(move |db| match grant {
-            Some((token, keys)) => db.execute(
-                "INSERT INTO licenses (issuer, did, token, keys) VALUES (?1, ?2, ?3, ?4)
-                 ON CONFLICT (issuer, did) DO UPDATE SET token = excluded.token, keys = excluded.keys",
-                (issuer, did, token, keys.to_json()),
-            ),
-            None => db.execute("DELETE FROM licenses WHERE issuer = ?1 AND did = ?2", (issuer, did)),
-        }).await?;
-        self.changed.send_replace(());
-        Ok(())
+        let generation = self
+            .db
+            .call(move |db| {
+                db.query_one(
+                    "SELECT generation FROM license_generations WHERE issuer = ?1 AND did = ?2",
+                    (issuer, did),
+                    |row| row.get(0),
+                )
+                .optional()
+            })
+            .await?;
+        Ok(generation.unwrap_or(0))
+    }
+
+    async fn store(&self, generation: i64, grant: Option<(String, KeySet)>) -> Result<()> {
+        let (issuer, did) = (self.issuer.clone(), self.did.clone());
+        let changed = self.changed.clone();
+        self.db.call(move |db| -> Result<()> {
+            let tx = db.transaction()?;
+            let updated = tx.execute(
+                "INSERT INTO license_generations (issuer, did, generation) VALUES (?1, ?2, 1)
+                 ON CONFLICT (issuer, did) DO UPDATE SET generation = generation + 1
+                 WHERE generation = ?3",
+                (&issuer, &did, generation),
+            )?;
+            ensure!(updated == 1, "license changed during request");
+            match grant {
+                Some((token, keys)) => tx.execute(
+                    "INSERT INTO licenses (issuer, did, token, keys) VALUES (?1, ?2, ?3, ?4)
+                     ON CONFLICT (issuer, did) DO UPDATE SET token = excluded.token, keys = excluded.keys",
+                    (issuer, did, token, keys.to_json()),
+                ),
+                None => tx.execute("DELETE FROM licenses WHERE issuer = ?1 AND did = ?2", (issuer, did)),
+            }?;
+            tx.commit()?;
+            changed.send_replace(());
+            Ok(())
+        }).await.map_err(call_error)
     }
 
     pub async fn cached(&self) -> Result<Option<(String, Claims)>> {
@@ -504,6 +539,79 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cancelled_stores_notify_only_after_commit() -> Result<()> {
+        let server = MockServer::start().await;
+        let license = client(&server)?;
+        keys(&server, "one").await;
+        let token = token(&license, "one", 0)?;
+        let (keys, _) = license.verify_issued(&token).await?;
+        let mut changes = license.changed.subscribe();
+        for grant in [Some((token, keys)), None] {
+            let present = grant.is_some();
+            let generation = license.generation().await?;
+            // hold the database thread until the queued caller is gone
+            let (release, wait) = std::sync::mpsc::channel();
+            let mut gate = std::pin::pin!(license.db.call_raw(move |_| wait.recv()));
+            assert!(futures_util::poll!(&mut gate).is_pending());
+            {
+                let store = std::pin::pin!(license.store(generation, grant));
+                assert!(futures_util::poll!(store).is_pending());
+            }
+            release.send(())?;
+            gate.await??;
+            assert_eq!(license.cached().await?.is_some(), present);
+            assert!(changes.has_changed()?);
+            changes.borrow_and_update();
+        }
+        let generation = license.generation().await?;
+        license
+            .db
+            .call(|db| db.execute("DROP TABLE licenses", []))
+            .await?;
+        assert!(license.store(generation, None).await.is_err());
+        assert_eq!(license.generation().await?, generation);
+        assert!(!changes.has_changed()?);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn stale_refresh_cannot_undo_another_clients_deactivation() -> Result<()> {
+        let server = MockServer::start().await;
+        let file = tempfile::NamedTempFile::new()?;
+        let open = || -> Result<License> {
+            let mut db = rusqlite::Connection::open(file.path())?;
+            COMMON_MIGRATIONS.to_latest(&mut db)?;
+            License::new(&server.uri(), &device_key(), db.into())
+        };
+        let (first, second) = (open()?, open()?);
+        keys(&server, "one").await;
+        reply(&server, REFRESH, issued(&first, "one", 1)?).await;
+        first.refresh().await?;
+        assert!(second.cached().await?.is_some());
+        reply(&server, REFRESH, issued(&first, "one", 0)?).await;
+        let (Issued { token }, generation) = first.request(REFRESH, Some(json!({}))).await?;
+        let (keys, _) = first.verify_issued(&token).await?;
+        reply(
+            &server,
+            DEACTIVATE,
+            ok(json!({
+                "deactivated":true, "device_did":second.did
+            })),
+        )
+        .await;
+        second.deactivate().await?;
+        let changes = first.changed.subscribe();
+        let err = first
+            .store(generation, Some((token, keys)))
+            .await
+            .unwrap_err();
+        assert_eq!(err.to_string(), "license changed during request");
+        assert!(!changes.has_changed()?);
+        assert!(first.cached().await?.is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn refresh_wakes_on_activation_and_rotates_keys() -> Result<()> {
         let server = MockServer::start().await;
         let license = client(&server)?;
@@ -540,7 +648,10 @@ mod tests {
         license.refresh().await?;
         let (_, keys) = license.load().await?.unwrap();
         license
-            .store(Some((token(&license, "one", 25)?, keys)))
+            .store(
+                license.generation().await?,
+                Some((token(&license, "one", 25)?, keys)),
+            )
             .await?;
         assert!(license.cached().await?.is_none());
         reply(&server, REFRESH, issued(&license, "one", 13)?).await;

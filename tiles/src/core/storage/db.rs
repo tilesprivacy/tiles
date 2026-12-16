@@ -129,7 +129,18 @@ const COMMON_MIGRATION_ARRAY: &[M] = &[
             keys TEXT NOT NULL,
             PRIMARY KEY (issuer, did)
         );",
-    ),
+    )
+    .down("DROP TABLE licenses; ALTER TABLE licenses_legacy RENAME TO licenses;"),
+    // keep the generation even when the grant is gone
+    M::up(
+        "CREATE TABLE license_generations (
+            issuer TEXT NOT NULL,
+            did TEXT NOT NULL,
+            generation INTEGER NOT NULL,
+            PRIMARY KEY (issuer, did)
+        );",
+    )
+    .down("DROP TABLE license_generations;"),
 ];
 
 pub(in crate::core) const COMMON_MIGRATIONS: Migrations =
@@ -334,6 +345,28 @@ mod tests {
         })?;
         assert_eq!(id, "id");
         assert!(!db.prepare("SELECT 1 FROM licenses")?.exists([])?);
+
+        db.execute_batch(
+            "INSERT INTO users (id, user_id, account_type) VALUES ('a', 'b', 'local');
+             INSERT INTO licenses VALUES ('issuer', 'did', 'token', 'keys');
+             INSERT INTO license_generations VALUES ('issuer', 'did', 1);",
+        )?;
+        COMMON_MIGRATIONS.to_version(&mut db, 6)?;
+        Migrations::from_slice(&COMMON_MIGRATION_ARRAY[..6]).to_latest(&mut db)?;
+        assert!(
+            db.prepare("SELECT 1 FROM users WHERE id = 'a'")?
+                .exists([])?
+        );
+        assert!(
+            db.prepare("SELECT 1 FROM licenses WHERE activation_id = 'id'")?
+                .exists([])?
+        );
+        COMMON_MIGRATIONS.to_latest(&mut db)?;
+        assert!(!db.prepare("SELECT 1 FROM licenses")?.exists([])?);
+        assert!(
+            !db.prepare("SELECT 1 FROM license_generations")?
+                .exists([])?
+        );
         Ok(())
     }
 
