@@ -3,9 +3,10 @@
 pub mod ticket;
 use std::{collections::HashMap, str::FromStr, sync::Arc, time::Duration};
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow, bail};
 use axum::body::Bytes;
-use dialog_ucan::time::TimeRange;
+use dialog_ucan::{InvocationChain, time::TimeRange};
+use dialog_varsig::AnySignature;
 use futures_util::{StreamExt, TryStreamExt};
 use iroh::{
     Endpoint, EndpointAddr, EndpointId, NET_REPORT_TIMEOUT, PublicKey, Signature,
@@ -569,11 +570,23 @@ async fn handle_sync_events(
 }
 
 async fn verify_invocation_token(auth_token: &str, msg: &NetworkMessage) -> Result<TimeRange> {
+    let invocation = parse_link_or_sync_invocation(auth_token, msg)?;
+    verify_invocation(invocation, get_db_conn(&DBTYPE::COMMON)?.into()).await
+}
+
+fn parse_link_or_sync_invocation(
+    auth_token: &str,
+    msg: &NetworkMessage,
+) -> Result<InvocationChain<AnySignature>> {
     let invocation = parse_invocation_token(auth_token)?;
+    // This is subjected to change, peer will invoke w certain sync commands instead
+    if !invocation.command().segments().is_empty() {
+        bail!("Invocation command requested is not valid, expected powerline")
+    }
     if invocation.issuer().as_str() != msg.from_did || invocation.subject().as_str() != msg.to_did {
         return Err(anyhow!("Invocation token not belong to sender"));
     }
-    verify_invocation(invocation, get_db_conn(&DBTYPE::COMMON)?.into()).await
+    Ok(invocation)
 }
 
 /// Creats an Iroh endpoint. All the tiles communication references this endpoint
@@ -1403,6 +1416,47 @@ mod tests {
         };
 
         SignedNetworkMessage::sign_with_secret_key(message, secret_key)
+    }
+
+    #[tokio::test]
+    async fn link_and_sync_require_unrestricted_invocations() -> anyhow::Result<()> {
+        use super::inference::tests::invocation_fixture;
+
+        let all = super::Capability::All.commands();
+        let restricted = vec!["remote_inference".to_owned(), "use".to_owned()];
+        for (command, allowed) in [(restricted, false), (all, true)] {
+            let (token, peer, db) =
+                invocation_fixture(command.clone(), command, false, true).await?;
+            let msg = NetworkMessage {
+                from_did: get_did_from_public_key(peer.as_bytes())?,
+                from_nickname: "sender".to_owned(),
+                to_did: super::get_current_user(&db)?.user_id,
+                is_online: true,
+                body: MessageBody::LinkRequest {
+                    auth_token: token.clone(),
+                    peer_delegation_token: String::new(),
+                    nickname: None,
+                },
+                nonce: [7; 16],
+                timestamp: get_unix_time_now(),
+                msg_type: NetworkMessageType::Link,
+            };
+
+            // Both chains are valid for their claimed command.
+            super::verify_invocation(super::parse_invocation_token(&token)?, db.into()).await?;
+            let result = super::parse_link_or_sync_invocation(&token, &msg);
+            if allowed {
+                result?;
+            } else {
+                assert!(
+                    result
+                        .unwrap_err()
+                        .to_string()
+                        .contains("expected powerline")
+                );
+            }
+        }
+        Ok(())
     }
 
     #[test]

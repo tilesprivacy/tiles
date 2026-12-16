@@ -32,7 +32,7 @@ use dialog_ucan::{
 };
 use dialog_varsig::{AnySignature, Did, Principal, Signature, eddsa::Ed25519Signature};
 use futures_util::TryFutureExt;
-use log::{info, warn};
+use log::warn;
 
 use serde::{Deserialize, Serialize};
 use tokio_rusqlite::rusqlite::{
@@ -322,10 +322,6 @@ pub async fn add_token(
 ) -> Result<Token> {
     let delegation_chain = Token::get_delegation_chain_from_str(delegation_chain_token)?;
 
-    info!(
-        "{:#?}",
-        Token::inspect_delegation_chain(delegation_chain_token)?
-    );
     if delegation_chain
         .expiration()
         .is_none_or(|expiration| expiration <= Timestamp::now())
@@ -521,7 +517,6 @@ fn save_token<S: Signature>(
 /// Create an invocation token with the delegation tokens
 pub async fn create_invocation_token(
     token: Token,
-
     conn: tokio_rusqlite::Connection,
     capability: Capability,
 ) -> Result<String> {
@@ -710,7 +705,7 @@ pub fn fetch_linked_tokens(conn: &Connection, issuer_did: &str) -> Result<Vec<To
     )
 }
 
-/// Fetch the tokens with given issuer_did and that are linked
+/// Fetch the tokens with given issuer_did and that is linked with the device
 pub fn fetch_current_device_linked_token(conn: &Connection, issuer_did: &str) -> Result<Token> {
     let user = get_current_user(conn)?;
     let tokens = fetch_tokens(
@@ -1425,6 +1420,7 @@ mod tests {
                 .unwrap();
 
         let inv = parse_invocation_token(&invocation_token).unwrap();
+
         assert!(
             process_invocation_verification(inv, db_conn_async)
                 .await

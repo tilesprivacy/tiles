@@ -698,7 +698,7 @@ where
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::core::account::local::{create_dummy_user, tests::setup_db_conn_v2};
     use axum::response::{IntoResponse, Sse};
@@ -760,7 +760,7 @@ mod tests {
         assert!(body.contains("database unavailable"));
     }
 
-    async fn invocation_fixture(
+    pub(in crate::core::network) async fn invocation_fixture(
         delegation_command: Vec<String>,
         command: Vec<String>,
         wrong_subject: bool,
