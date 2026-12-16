@@ -24,6 +24,7 @@ pub struct Claims {
     pub sub: String,
     pub iat: Timestamp,
     pub exp: Timestamp,
+    /// unique token id, regenerated on each refresh
     pub jti: Uuid,
     pub license_status: LicenseStatus,
     #[serde(deserialize_with = "known_entitlements")]

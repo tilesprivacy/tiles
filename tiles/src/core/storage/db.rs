@@ -126,7 +126,7 @@ const COMMON_MIGRATION_ARRAY: &[M] = &[
             issuer TEXT NOT NULL,
             did TEXT NOT NULL,
             token TEXT NOT NULL,
-            keys TEXT NOT NULL,
+            keys TEXT NOT NULL, -- issuer's public keys for offline signature verification
             PRIMARY KEY (issuer, did)
         );",
     )
