@@ -1,10 +1,8 @@
 //! Module that deals with authorization primitives
 
 use std::{
-    collections::HashMap,
     fmt::Display,
     str::FromStr,
-    sync::{Arc, Mutex},
     time::{Duration, SystemTime},
 };
 
@@ -23,17 +21,19 @@ use crate::{
     utils::{config::get_app_name, get_unix_time_now},
 };
 use anyhow::{Context, Result, anyhow, bail};
-use cid::Cid;
+
 use dialog_credentials::{DidKeyResolver, Ed25519Signer, KeyExport};
 use dialog_ucan::{
-    Delegation, DelegationBuilder, Environment, Invocation, InvocationBuilder,
-    UnverifiedRevocations, VerificationContext,
-    future::Sendable,
+    Container, Delegation, DelegationBuilder, DelegationChain, Environment, Invocation,
+    InvocationBuilder, InvocationChain, UnverifiedRevocations, VerificationContext,
+    delegation::policy::predicate::Predicate,
     subject::Subject,
     time::{TimeRange, timestamp::Timestamp},
 };
-use dialog_varsig::{Did, Principal, Signature, eddsa::Ed25519Signature};
-use log::warn;
+use dialog_varsig::{AnySignature, Did, Principal, Signature, eddsa::Ed25519Signature};
+use futures_util::TryFutureExt;
+use log::{info, warn};
+
 use serde::{Deserialize, Serialize};
 use tokio_rusqlite::rusqlite::{
     Connection, ToSql, params, params_from_iter,
@@ -58,35 +58,163 @@ pub struct Token {
     pub updated_at: u64,
     pub aud_did: String,
     pub nickname: Option<String>,
+    // converts the bytes to base64 string for REST APIS
+    #[serde(default, with = "base64_option")]
+    pub delegation_chain: Option<Vec<u8>>,
 }
+
+/// One delegation in a decoded chain, ordered from root to leaf.
+#[derive(Debug, Serialize)]
+pub struct InspectedDelegation {
+    pub cid: String,
+    pub issuer: String,
+    pub audience: String,
+    pub subject: Option<String>,
+    pub command: String,
+    pub policy: Vec<Predicate>,
+    pub not_before: Option<u64>,
+    pub expiration: Option<u64>,
+    pub metadata: serde_json::Value,
+    pub nonce: String,
+}
+
 impl Token {
     /// Returns a `Token`
     pub fn parse_ucan_delegation(token: &str) -> Result<Self> {
-        let delegation_token_bytes = data_encoding::BASE64
-            .decode(token.as_bytes())
-            .context("Delegation token is in invalid base64")?;
-        let delegation: Delegation<Ed25519Signature> =
-            serde_ipld_dagcbor::from_slice(&delegation_token_bytes)
-                .context("Invalid Delegation")?;
+        let delegation_chain = Self::get_delegation_chain_from_str(token)?;
 
         // if delegation command list is empty, that means powerline
-        let token_type = if delegation.command().0.is_empty() {
+        let token_type = if delegation_chain.ability() == "/" {
             TokenType::Linked
         } else {
             TokenType::Peer
         };
+        let leaf_delegation = get_last_delegation(&delegation_chain)?;
+
+        let token_serialized = serde_ipld_dagcbor::to_vec(&leaf_delegation)?;
+
+        let token = data_encoding::BASE64.encode(&token_serialized);
         Ok(Self {
             id: Uuid::now_v7().to_string(),
-            did: delegation.issuer().to_string(),
+            did: leaf_delegation.issuer().to_string(),
             token: token.to_string(),
-            cid: delegation.to_cid().to_string(),
+            cid: leaf_delegation.to_cid().to_string(),
             r#type: token_type,
             created_at: get_unix_time_now(),
             updated_at: get_unix_time_now(),
-            aud_did: delegation.audience().to_string(),
+            aud_did: leaf_delegation.audience().to_string(),
             nickname: None,
+            delegation_chain: Some(delegation_chain.to_bytes()?),
         })
     }
+
+    pub fn get_delegation_chain(&self) -> Result<DelegationChain> {
+        if let Some(chain) = &self.delegation_chain {
+            DelegationChain::try_from(chain.as_slice()).map_err(Into::into)
+        } else {
+            bail!("Delegation chain not found")
+        }
+    }
+
+    pub fn encode_delegation_chain(&self) -> Result<String> {
+        let chain = self.get_delegation_chain()?;
+        let encoded = Container::from(&chain).encode(dialog_ucan::Tag::Base64)?;
+        String::from_utf8(encoded).map_err(Into::into)
+    }
+
+    pub fn get_delegation_chain_from_str(delegation_token: &str) -> Result<DelegationChain> {
+        // because the serialize delegationChain is containerized tagged base64
+        let delegation_chain_container = Container::decode(delegation_token.as_bytes())?;
+
+        DelegationChain::try_from(delegation_chain_container).map_err(Into::into)
+    }
+
+    /// Inspect every delegation in a chain token, from root to leaf.
+    pub fn inspect_delegation_chain(delegation_token: &str) -> Result<Vec<InspectedDelegation>> {
+        let chain = Self::get_delegation_chain_from_str(delegation_token)?;
+        chain
+            .proofs()
+            .map(|delegation| {
+                Ok(InspectedDelegation {
+                    cid: delegation.to_cid().to_string(),
+                    issuer: delegation.issuer().to_string(),
+                    audience: delegation.audience().to_string(),
+                    subject: match delegation.subject() {
+                        Subject::Specific(did) => Some(did.to_string()),
+                        Subject::Any => None,
+                    },
+                    command: delegation.command().to_string(),
+                    policy: delegation.policy().clone(),
+                    not_before: delegation.not_before().map(|time| time.to_unix()),
+                    expiration: delegation.expiration().map(|time| time.to_unix()),
+                    metadata: serde_json::to_value(delegation.meta())?,
+                    nonce: delegation.nonce().to_string(),
+                })
+            })
+            .collect()
+    }
+
+    pub fn get_subject_did(&self) -> Result<String> {
+        let delegation_chain = Self::get_delegation_chain(self)?;
+        if let Some(did) = delegation_chain.subject() {
+            Ok(did.to_string())
+        } else {
+            bail!("Subject should be there")
+        }
+    }
+}
+
+/// Backfill tokens saved before delegation chains and base32 CIDs were used.
+pub fn backfill_legacy_tokens(conn: &mut Connection) -> Result<()> {
+    let tx = conn.transaction()?;
+    backfill_legacy_tokens_in_tx(&tx)?;
+    tx.commit()?;
+    Ok(())
+}
+
+pub(crate) fn backfill_legacy_tokens_in_tx(conn: &Connection) -> Result<()> {
+    let needs_backfill: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM tokens WHERE delegation_chain IS NULL OR cid NOT GLOB 'b*')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !needs_backfill {
+        return Ok(());
+    }
+
+    let rows = {
+        let mut stmt = conn.prepare(
+            "SELECT id, token, cid, delegation_chain FROM tokens \
+             WHERE delegation_chain IS NULL OR cid NOT GLOB 'b*'",
+        )?;
+        stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, Option<Vec<u8>>>(3)?,
+            ))
+        })?
+        .collect::<tokio_rusqlite::rusqlite::Result<Vec<_>>>()?
+    };
+
+    for (id, token, cid, chain_bytes) in rows {
+        let (canonical_cid, chain_bytes) = if let Some(chain_bytes) = chain_bytes {
+            (cid.parse::<cid::Cid>()?.to_string(), chain_bytes)
+        } else {
+            let delegation_bytes = data_encoding::BASE64
+                .decode(token.as_bytes())
+                .context("Invalid legacy delegation token")?;
+            let chain = DelegationChain::from_delegation_bytes(vec![delegation_bytes])?;
+            (chain.proof_cids()[0].to_string(), chain.to_bytes()?)
+        };
+
+        conn.execute(
+            "UPDATE tokens SET cid = ?1, delegation_chain = ?2 WHERE id = ?3",
+            params![canonical_cid, chain_bytes, id],
+        )?;
+    }
+    Ok(())
 }
 
 impl FromSql for TokenType {
@@ -176,27 +304,40 @@ pub async fn create_token(
     Ok(token)
 }
 
+fn get_last_delegation(delegation_chain: &DelegationChain) -> Result<Delegation<Ed25519Signature>> {
+    let delegations = delegation_chain
+        .proofs()
+        .collect::<Vec<&Delegation<AnySignature>>>();
+    if let Some(last_delegation) = delegations.last() {
+        serde_ipld_dagcbor::from_slice(last_delegation.encoded()).context("Invalid Delegation")
+    } else {
+        bail!("No leaf delegation found")
+    }
+}
+
 pub async fn add_token(
-    delegation_token: &str,
+    delegation_chain_token: &str,
     db_conn: tokio_rusqlite::Connection,
     nickname: Option<&str>,
 ) -> Result<Token> {
-    let delegation_token_bytes = data_encoding::BASE64
-        .decode(delegation_token.as_bytes())
-        .context("Delegation token is in invalid base64")?;
-    let delegation: Delegation<Ed25519Signature> =
-        serde_ipld_dagcbor::from_slice(&delegation_token_bytes).context("Invalid Delegation")?;
+    let delegation_chain = Token::get_delegation_chain_from_str(delegation_chain_token)?;
 
-    if delegation
+    info!(
+        "{:#?}",
+        Token::inspect_delegation_chain(delegation_chain_token)?
+    );
+    if delegation_chain
         .expiration()
-        .is_some_and(|expiration| expiration <= Timestamp::now())
-        || delegation.expiration().is_none()
+        .is_none_or(|expiration| expiration <= Timestamp::now())
     {
         bail!("Delegation token has expired or null");
     }
 
+    // get the leaf delegation
+    let leaf_delegation = get_last_delegation(&delegation_chain)?;
+
     // if delegation command list is empty, that means powerline
-    let token_type = if delegation.command().0.is_empty() {
+    let token_type = if leaf_delegation.command().0.is_empty() {
         TokenType::Linked
     } else {
         TokenType::Peer
@@ -205,7 +346,14 @@ pub async fn add_token(
     let token = db_conn
         .call(move |conn| {
             let nick = nickname.as_deref();
-            save_token(conn, delegation, nick, token_type)
+
+            save_token(
+                conn,
+                leaf_delegation,
+                nick,
+                token_type,
+                Some(delegation_chain.to_bytes()?),
+            )
         })
         .await
         .map_err(call_error)?;
@@ -247,10 +395,20 @@ async fn generate_delegation_token(
     } else {
         params.aud_nickname
     };
+
+    let delegation_chain =
+        DelegationChain::from_delegation_bytes(vec![delegation.encoded().to_vec()])?;
+
     let delegation_token = common_db_conn
         .call(move |conn| {
             let nick = nickname.as_deref();
-            save_token(conn, delegation, nick, token_type)
+            save_token(
+                conn,
+                delegation,
+                nick,
+                token_type,
+                Some(delegation_chain.to_bytes()?),
+            )
         })
         .await
         .map_err(call_error)?;
@@ -276,12 +434,13 @@ fn save_token<S: Signature>(
     delegation: Delegation<S>,
     nickname: Option<&str>,
     token_type: TokenType,
+
+    delegation_chain: Option<Vec<u8>>,
 ) -> Result<Token> {
     let issuer_did = delegation.issuer().did();
     let aud_did = delegation.audience().did();
-    let token_cid = delegation
-        .to_cid()
-        .to_string_of_base(cid::multibase::Base::Base64)?;
+    let token_cid = delegation.to_cid().to_string();
+
     let token_serialized = serde_ipld_dagcbor::to_vec(&delegation)?;
 
     let token = data_encoding::BASE64.encode(&token_serialized);
@@ -299,8 +458,21 @@ fn save_token<S: Signature>(
 
     let resp = {
         let mut stmt = txn.prepare(
-        "insert into tokens(id, did, token, cid, created_at, updated_at, type, aud_did, nickname) values (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9) on conflict(did, aud_did) where type = 'linked' do update set token = ?3, updated_at = ?6, cid = ?4, nickname = ?9",
-    )?;
+            "INSERT INTO tokens (
+                id, did, token, cid, created_at, updated_at, type, aud_did,
+                nickname, delegation_chain
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+            ON CONFLICT(did, aud_did) WHERE type = 'linked' DO UPDATE SET
+                token = ?3,
+                updated_at = ?6,
+                cid = ?4,
+                nickname = ?9,
+                delegation_chain = ?10
+            ON CONFLICT(cid) DO UPDATE SET
+                updated_at = excluded.updated_at,
+                nickname = COALESCE(excluded.nickname, tokens.nickname),
+                delegation_chain = COALESCE(excluded.delegation_chain, tokens.delegation_chain)",
+        )?;
 
         let resp = match stmt.execute(params![
             Uuid::now_v7().to_string(),
@@ -311,7 +483,8 @@ fn save_token<S: Signature>(
             get_unix_time_now() as f64,
             token_type,
             aud_did.as_str(),
-            nickname
+            nickname,
+            delegation_chain
         ]) {
             Ok(_res) => {
                 let token = fetch_token_by_cid(&token_cid, conn)?;
@@ -347,7 +520,8 @@ fn save_token<S: Signature>(
 
 /// Create an invocation token with the delegation tokens
 pub async fn create_invocation_token(
-    tokens_delegated: Vec<&str>,
+    token: Token,
+
     conn: tokio_rusqlite::Connection,
     capability: Capability,
 ) -> Result<String> {
@@ -359,175 +533,90 @@ pub async fn create_invocation_token(
     let signing_key = get_signing_key(&app_name, &user.user_id)?;
     let keyexport = KeyExport::from(&signing_key.to_bytes());
     let issuer: Ed25519Signer = Ed25519Signer::import(keyexport).await?;
-    generate_invocation_token(issuer, tokens_delegated, capability).await
-}
 
-pub async fn create_auth_invocation_token(
-    subject_did: &str,
-    common_conn: tokio_rusqlite::Connection,
-    capability: Capability,
-) -> Result<String> {
-    let sub_did = subject_did.to_owned();
-    let user_did = common_conn
-        .call(|conn| get_current_user(conn))
-        .await
-        .map_err(call_error)?;
-    let mut delegated_tokens = common_conn
-        .call(move |conn| fetch_delegated_tokens(&sub_did, conn, None))
-        .await
-        .map_err(call_error)?;
-
-    delegated_tokens.sort_by_key(|b| std::cmp::Reverse(b.created_at));
-
-    // we need to find the delegated token, that can cover the capability
-    // we needed for the invocation and not expired
-
-    let valid_delegated_tokens = delegated_tokens
-        .iter()
-        .filter(|token| {
-            let res = data_encoding::BASE64
-                .decode(token.token.as_bytes())
-                .map_err(|err| anyhow!("decode err {:?}", err))
-                .and_then(|delegation_token_bytes| {
-                    serde_ipld_dagcbor::from_slice::<Delegation<Ed25519Signature>>(
-                        &delegation_token_bytes,
-                    )
-                    .map_err(|err| anyhow!("decode err {:?}", err))
-                    .map(|delegation| {
-                        is_valid_delegation_for_invocation_command(
-                            &delegation,
-                            &capability,
-                            &user_did.user_id,
-                        )
-                    })
-                });
-            res.unwrap_or_default()
-        })
-        .collect::<Vec<&Token>>();
-
-    if valid_delegated_tokens.is_empty() {
-        bail!("No delegations available for this invocation");
-    } else {
-        create_invocation_token(
-            vec![valid_delegated_tokens[0].token.as_str()],
-            common_conn,
-            capability,
-        )
-        .await
-    }
-}
-
-fn is_valid_delegation_for_invocation_command(
-    delegation: &Delegation<Ed25519Signature>,
-    invocation_capability: &Capability,
-    user_did: &str,
-) -> bool {
-    let del_cmds = delegation.command().segments();
-
-    let inv_cmds = invocation_capability.commands();
-
-    let is_time_valid = TimeRange::from(delegation).check(&Timestamp::now()).is_ok();
-    delegation.audience().as_str() == user_did && inv_cmds.starts_with(del_cmds) && is_time_valid
+    generate_invocation_token(issuer, token, capability).await
 }
 
 async fn generate_invocation_token(
     issuer: Ed25519Signer,
-    tokens_delegated: Vec<&str>,
+
+    token: Token,
     capability: Capability,
 ) -> Result<String> {
-    if tokens_delegated.is_empty() {
-        return Err(anyhow!("Atleast one delegated token was expected"));
-    };
-
     let (commands, _predicates, _token_type) = generate_commands_and_predicates(capability);
-    let mut delegations: Vec<Delegation<Ed25519Signature>> = vec![];
-    for token in tokens_delegated {
-        let token_delegated_in_bytes = data_encoding::BASE64.decode(token.as_bytes())?;
-        delegations.push(serde_ipld_dagcbor::from_slice(&token_delegated_in_bytes)?)
-    }
 
-    // prolly no need to set since invocation check returns TimeRange. It won't, but maybe InvocationChain might. Phase 5
-    let last_delegation = delegations
-        .last()
-        .context("Its impossible to have a none value")?;
+    let delegation_chain = token.get_delegation_chain()?;
 
-    let Some(last_delegation_expiry) = last_delegation.expiration() else {
-        bail!("Delegation must hav a non-null expiry")
+    let Some(sub) = delegation_chain.subject() else {
+        bail!("Subject cannot be empty")
     };
-
+    let Some(exp) = delegation_chain.expiration() else {
+        bail!("Expiration is mandatory")
+    };
     let invocation = InvocationBuilder::<Ed25519Signature>::new()
         .issuer(issuer)
-        .audience(delegations[0].issuer())
-        .subject(delegations[0].issuer())
+        .audience(sub)
+        .subject(sub)
         .command(commands)
-        .expiration(last_delegation_expiry)
-        .proofs(delegations.iter().map(|d| d.to_cid()).collect())
+        .expiration(exp)
+        .proofs(
+            delegation_chain
+                .proof_cids()
+                .iter()
+                .map(|c| c.to_owned())
+                .collect(),
+        )
         .try_build()
         .await?;
 
-    let invocation_serialized = serde_ipld_dagcbor::to_vec(&invocation)
-        .context("Failed to serialize invocation to dag cbor bytes")?;
+    let inv_bytes = serde_ipld_dagcbor::to_vec(&invocation)?;
+    let invocation_anysig: Invocation<AnySignature> = serde_ipld_dagcbor::from_slice(&inv_bytes)?;
+    let invocation_chain =
+        InvocationChain::new(invocation_anysig, delegation_chain.export().collect());
 
-    let invocation_token = data_encoding::BASE64.encode(&invocation_serialized);
+    let inv_container_bytes =
+        Container::from(&invocation_chain).encode(dialog_ucan::Tag::Base64)?;
 
-    Ok(invocation_token)
+    String::from_utf8(inv_container_bytes).map_err(Into::into)
 }
-
 pub async fn verify_invocation(
-    invocation: Invocation<Ed25519Signature>,
+    invocation: InvocationChain<AnySignature>,
     db_conn: tokio_rusqlite::Connection,
 ) -> Result<TimeRange> {
     process_invocation_verification(invocation, db_conn).await
 }
 
-pub fn parse_invocation_token(invocation_token: &str) -> Result<Invocation<Ed25519Signature>> {
-    let invocation_token_bytes = data_encoding::BASE64.decode(invocation_token.as_bytes())?;
-
-    let invocation: Invocation<Ed25519Signature> =
-        serde_ipld_dagcbor::from_slice(&invocation_token_bytes)?;
-
-    Ok(invocation)
+pub fn parse_invocation_token(invocation_token: &str) -> Result<InvocationChain<AnySignature>> {
+    let inv_chain_container = Container::decode(invocation_token.as_bytes())?;
+    InvocationChain::try_from(inv_chain_container).map_err(Into::into)
 }
 
 async fn process_invocation_verification(
-    invocation: Invocation<Ed25519Signature>,
+    invocation_chain: InvocationChain<AnySignature>,
     db_conn: tokio_rusqlite::Connection,
 ) -> Result<TimeRange> {
-    let hash_store: HashMap<Cid, Arc<Delegation<Ed25519Signature>>> = HashMap::new();
-
-    let delegation_store: Arc<Mutex<HashMap<Cid, Arc<Delegation<Ed25519Signature>>>>> =
-        Arc::new(Mutex::new(hash_store));
-
-    let audience = invocation.audience().to_string();
-    let tokens = db_conn
-        .call(move |conn| {
-            let aud_str = audience.as_str();
-            fetch_delegated_tokens(aud_str, conn, None)
-        })
-        .await
-        .map_err(call_error)?;
-
-    {
-        let mut delegation_store_guard = delegation_store.lock().unwrap();
-
-        for token in tokens {
-            let delegation_token_bytes = data_encoding::BASE64.decode(token.token.as_bytes())?;
-            let delegation: Delegation<Ed25519Signature> =
-                serde_ipld_dagcbor::from_slice(&delegation_token_bytes)?;
-
-            delegation_store_guard.insert(Cid::from_str(&token.cid)?, Arc::new(delegation));
-        }
-    }
-
     let env = Environment::new(
-        delegation_store.clone(),
+        invocation_chain.proof_store(),
         DidKeyResolver,
         UnverifiedRevocations,
     );
 
+    let Some(root_cid) = invocation_chain.proofs().first() else {
+        bail!("root cid missing")
+    };
+
+    let rcid = root_cid.to_string();
+    let root_delegation = db_conn
+        .call(move |conn| fetch_token_by_cid(&rcid, conn))
+        .map_err(call_error)
+        .await?;
+
+    if root_delegation.is_none() {
+        bail!("Root delegation is not available locally, invocation failed")
+    }
     let ctx = VerificationContext::at(&env, Some(Timestamp::now()));
 
-    match invocation.check::<Sendable, _, _, _>(&ctx).await {
+    match invocation_chain.verify(&ctx).await {
         Ok(res) => Ok(res),
         Err(err) => {
             warn!("Invocation verification failed due to {:?}", err);
@@ -555,8 +644,8 @@ pub fn fetch_delegated_tokens(
 
 pub fn fetch_tokens(conn: &Connection, filter: TokenQueryOptions) -> Result<Vec<Token>> {
     let mut final_query: String = String::from("");
-    let base_query =
-        "SELECT id, did, token, cid, created_at, updated_at, type, aud_did, nickname FROM tokens";
+
+    let base_query = "SELECT id, did, token, cid, created_at, updated_at, type, aud_did, nickname, delegation_chain FROM tokens";
 
     final_query.push_str(base_query);
 
@@ -596,6 +685,8 @@ pub fn fetch_tokens(conn: &Connection, filter: TokenQueryOptions) -> Result<Vec<
             r#type: row.get(6)?,
             aud_did: row.get(7)?,
             nickname: row.get(8)?,
+
+            delegation_chain: row.get(9)?,
         })
     })?;
 
@@ -618,6 +709,61 @@ pub fn fetch_linked_tokens(conn: &Connection, issuer_did: &str) -> Result<Vec<To
         },
     )
 }
+
+/// Fetch the tokens with given issuer_did and that are linked
+pub fn fetch_current_device_linked_token(conn: &Connection, issuer_did: &str) -> Result<Token> {
+    let user = get_current_user(conn)?;
+    let tokens = fetch_tokens(
+        conn,
+        TokenQueryOptions {
+            issuer_did: Some(issuer_did.to_string()),
+            token_type: Some(TokenType::Linked),
+            aud_did: Some(user.user_id),
+        },
+    )?;
+    if tokens.is_empty() {
+        bail!("No linked token available issued by {}", issuer_did)
+    } else {
+        Ok(tokens[0].clone())
+    }
+}
+
+mod base64_option {
+    use dialog_ucan::Container;
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S>(value: &Option<Vec<u8>>, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        match value {
+            Some(bytes) => {
+                let encoded = Container::from_bytes(bytes)
+                    .and_then(|c| c.encode(dialog_ucan::Tag::Base64))
+                    .map_err(serde::ser::Error::custom)?;
+
+                let text = std::str::from_utf8(&encoded).map_err(serde::ser::Error::custom)?;
+
+                serializer.serialize_some(text)
+            }
+            None => serializer.serialize_none(),
+        }
+    }
+
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<Option<Vec<u8>>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        Option::<String>::deserialize(deserializer)?
+            .map(|s| {
+                Container::decode(s.as_bytes())
+                    .and_then(Container::into_bytes)
+                    .map_err(serde::de::Error::custom)
+            })
+            .transpose()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;
@@ -634,6 +780,106 @@ mod tests {
     };
 
     use super::*;
+
+    fn tagged_delegation(raw_token: &str) -> String {
+        let bytes = data_encoding::BASE64.decode(raw_token.as_bytes()).unwrap();
+        let chain = DelegationChain::from_delegation_bytes(vec![bytes]).unwrap();
+        let tagged = Container::from(&chain)
+            .encode(dialog_ucan::Tag::Base64)
+            .unwrap();
+        String::from_utf8(tagged).unwrap()
+    }
+
+    #[tokio::test]
+    async fn inspects_each_delegation_in_chain_order() -> Result<()> {
+        let root = Ed25519Signer::import(&[41; 32]).await?;
+        let middle = Ed25519Signer::import(&[42; 32]).await?;
+        let leaf = Ed25519Signer::import(&[43; 32]).await?;
+        let root_did = Did::from_str(&root.ed25519_did().to_string())?;
+        let middle_did = Did::from_str(&middle.ed25519_did().to_string())?;
+        let leaf_did = Did::from_str(&leaf.ed25519_did().to_string())?;
+        let subject = Subject::Specific(root_did.clone());
+        let first = DelegationBuilder::<Ed25519Signature>::new()
+            .issuer(root.clone())
+            .audience(&middle_did)
+            .subject(subject.clone())
+            .command(vec!["sync".to_owned()])
+            .try_build()
+            .await?;
+        let second = DelegationBuilder::<Ed25519Signature>::new()
+            .issuer(middle.clone())
+            .audience(&leaf_did)
+            .subject(subject)
+            .command(vec!["sync".to_owned()])
+            .try_build()
+            .await?;
+        let chain = DelegationChain::from_delegation_bytes(vec![
+            first.encoded().to_vec(),
+            second.encoded().to_vec(),
+        ])?;
+        let encoded = String::from_utf8(Container::from(&chain).encode(dialog_ucan::Tag::Base64)?)?;
+
+        let inspection = Token::inspect_delegation_chain(&encoded)?;
+        assert_eq!(inspection.len(), 2);
+        assert_eq!(inspection[0].cid, first.to_cid().to_string());
+        assert_eq!(inspection[1].cid, second.to_cid().to_string());
+        assert_eq!(inspection[1].audience, leaf_did.to_string());
+        assert_eq!(inspection[1].command, "/sync");
+        assert_eq!(inspection[0].subject, Some(root_did.to_string()));
+        let json = serde_json::to_value(&inspection)?;
+        assert_eq!(json[1]["cid"], second.to_cid().to_string());
+        assert!(json.is_array());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn backfills_legacy_delegation_chain_and_cid() -> Result<()> {
+        let mut conn = crate::core::account::local::tests::setup_db_schema();
+        create_dummy_user(&conn, None);
+        let signer = Ed25519Signer::import(&[80; 32]).await?;
+        let audience = Did::from_str("did:key:z6Mkp1F7iJfUaj8Yp9nBNEvL3pCz42QBHtzaV4JQw3xjn5ww")?;
+        let subject = Subject::Specific(Did::from_str(&signer.ed25519_did().to_string())?);
+        let (commands, predicates, _) = generate_commands_and_predicates(Capability::All);
+        let delegation = DelegationBuilder::<Ed25519Signature>::new()
+            .issuer(signer)
+            .audience(&audience)
+            .subject(subject)
+            .policy(predicates)
+            .expiration(Timestamp::new(
+                SystemTime::now() + Duration::from_secs(3600),
+            )?)
+            .command(commands)
+            .try_build()
+            .await?;
+        let token = save_token(&conn, delegation, None, TokenType::Linked, None)?;
+        let old_cid = token
+            .cid
+            .parse::<cid::Cid>()?
+            .to_string_of_base(cid::multibase::Base::Base64)?;
+        conn.execute(
+            "UPDATE tokens SET cid = ?1 WHERE id = ?2",
+            params![old_cid, token.id],
+        )?;
+
+        backfill_legacy_tokens(&mut conn)?;
+        let restored = fetch_token_by_cid(&token.cid, &conn)?.unwrap();
+        assert_eq!(
+            restored.get_delegation_chain()?.proof_cids()[0].to_string(),
+            token.cid
+        );
+        let chain_bytes = restored.delegation_chain.unwrap();
+
+        conn.execute(
+            "UPDATE tokens SET cid = ?1 WHERE id = ?2",
+            params![old_cid, token.id],
+        )?;
+        backfill_legacy_tokens(&mut conn)?;
+        let restored = fetch_token_by_cid(&token.cid, &conn)?.unwrap();
+        assert_eq!(restored.delegation_chain, Some(chain_bytes));
+        backfill_legacy_tokens(&mut conn)?;
+        Ok(())
+    }
+
     #[test]
     fn create_token_rejects_the_current_user_as_audience() {
         let user_id = "did:key:z6MkpCurrentUser";
@@ -712,7 +958,22 @@ mod tests {
 
         assert!(token.is_ok());
         let token = token.unwrap();
+
+        // let del_chain = token.get_delegation_chain().unwrap();
+        // del_chain.proof_cids().iter().for_each(|cid| {
+        //     println!(
+        //         "{}",
+        //         cid.to_string_of_base(cid::multibase::Base::Base58Btc)
+        //             .unwrap()
+        //     )
+        // });
+
+        // println!("{}", del_chain.ability());
+        // println!("\n{:?}", del_chain);
+        // let last_del_cid = del_chain.proof_cids().last().unwrap();
+
         assert_eq!(token.nickname, None);
+
         assert_eq!(token.r#type, TokenType::Linked);
         let t_token = token.token.clone();
         let delegation_token_bytes = data_encoding::BASE64.decode(t_token.as_bytes()).unwrap();
@@ -776,7 +1037,8 @@ mod tests {
         assert_eq!(token.aud_did, audience_did);
         assert_eq!(token.nickname.as_deref(), Some("alice"));
         assert!(matches!(token.r#type, TokenType::Peer));
-        assert!(!token.cid.is_empty());
+
+        assert!(token.cid.starts_with('b'));
 
         let t_token = token.token.clone();
         let delegation_token_bytes = data_encoding::BASE64.decode(t_token.as_bytes()).unwrap();
@@ -799,7 +1061,8 @@ mod tests {
             .call(|conn| Ok(create_dummy_user(conn, None)))
             .await
             .map_err(call_error);
-        let resp = add_token(token, db_conn_async.clone(), None).await;
+
+        let resp = add_token(&tagged_delegation(token), db_conn_async.clone(), None).await;
 
         assert!(resp.is_ok());
         let token_struct = resp.unwrap();
@@ -836,7 +1099,12 @@ mod tests {
             .await
             .map_err(call_error);
 
-        let resp = add_token(token, db_conn_async.clone(), Some("bunty")).await;
+        let resp = add_token(
+            &tagged_delegation(token),
+            db_conn_async.clone(),
+            Some("bunty"),
+        )
+        .await;
 
         assert!(resp.is_ok());
         let token_struct = resp.unwrap();
@@ -856,7 +1124,13 @@ mod tests {
         assert!(matches!(peer.account_type, ACCOUNT::PEER));
 
         let token = "glhARHCdirxNbF0FacMvSW5Se+eNV5yPkVtq9EliSNX879iYM4bZEQwQsDzl5HFFtX8A+ETBX17dz2u3Ihjdqi6rD6JhaEg0Ae0B7QETcXN1Y2FuL2RsZ0AxLjAuMC1yYy4xp2NhdWR4OGRpZDprZXk6ejZNa3FQbnZwMnhFUWFiRlo4bzF2eEFzOUJGVDJkTXVZM0cyaThXdjNKRHNOUDFNY2NtZGEvY2V4cBpszCIRY2lzc3g4ZGlkOmtleTp6Nk1rcWtQWVUzZVVTczdQZzROc1NUTmJtOWhLWjRNVTk5N3dLRmJCd3Q5Z0Q1azVjcG9sgGNzdWJ4OGRpZDprZXk6ejZNa3FrUFlVM2VVU3M3UGc0TnNTVE5ibTloS1o0TVU5OTd3S0ZiQnd0OWdENWs1ZW5vbmNlUIkXrgZSswKCMsMtZGovTkQ=";
-        let resp = add_token(token, db_conn_async.clone(), Some("bunty")).await;
+
+        let resp = add_token(
+            &tagged_delegation(token),
+            db_conn_async.clone(),
+            Some("bunty"),
+        )
+        .await;
 
         let peers = db_conn_async
             .call(|conn| {
@@ -894,7 +1168,10 @@ mod tests {
         save_peer_account_db(&db_conn.common, peer_did, "existing-nickname").unwrap();
 
         let db_conn_async: tokio_rusqlite::Connection = db_conn.common.into();
-        add_token(token, db_conn_async.clone(), None).await.unwrap();
+
+        add_token(&tagged_delegation(token), db_conn_async.clone(), None)
+            .await
+            .unwrap();
 
         let peer = db_conn_async
             .call(move |conn| get_user_info(conn, peer_did))
@@ -916,7 +1193,10 @@ mod tests {
         let _user = create_dummy_user(&db_conn.common, Some(issuer_did.clone()));
 
         let db_conn_async: tokio_rusqlite::Connection = db_conn.common.into();
-        let added_token = add_token(token, db_conn_async.clone(), None).await.unwrap();
+
+        let added_token = add_token(&tagged_delegation(token), db_conn_async.clone(), None)
+            .await
+            .unwrap();
 
         db_conn_async
             .call(move |conn| {
@@ -948,7 +1228,9 @@ mod tests {
         let db_conn = setup_db_conn_v2();
         let _user = create_dummy_user(&db_conn.common, None);
         let db_conn_async: tokio_rusqlite::Connection = db_conn.common.into();
-        let resp = add_token(token, db_conn_async.clone(), None).await;
+
+        let resp = add_token(&tagged_delegation(token), db_conn_async.clone(), None).await;
+        println!("{:?}", resp);
 
         assert!(resp.is_ok());
 
@@ -983,14 +1265,16 @@ mod tests {
         let db_conn = setup_db_conn_v2();
         let _user = create_dummy_user(&db_conn.common, None);
         let db_conn_async: tokio_rusqlite::Connection = db_conn.common.into();
-        let resp = add_token(token, db_conn_async.clone(), None).await;
+
+        let resp = add_token(&tagged_delegation(token), db_conn_async.clone(), None).await;
+
         assert!(resp.is_ok());
 
         assert_eq!(resp.unwrap().token, token);
 
         let tokenb = "glhACMCMJFAYFQBP/AwhUuH6A1B5eQWo1EWBg5X8B5CXAyDAb/LhTSM6ndct/N/0rz2K2tdOLkUFAkowwR4sd02zCKJhaEg0Ae0B7QETcXN1Y2FuL2RsZ0AxLjAuMC1yYy4xp2NhdWR4IGRpZDpwbGM6bWJrNndnbXhpYXRvdHp5NWIzcTU3bmF3Y2NtZGEvY2V4cBp87SJYY2lzc3g4ZGlkOmtleTp6Nk1rcWtQWVUzZVVTczdQZzROc1NUTmJtOWhLWjRNVTk5N3dLRmJCd3Q5Z0Q1azVjcG9sgGNzdWJ4OGRpZDprZXk6ejZNa3FrUFlVM2VVU3M3UGc0TnNTVE5ibTloS1o0TVU5OTd3S0ZiQnd0OWdENWs1ZW5vbmNlUFSdn3+p0ErihX4qr3oZZFo=";
 
-        let _resp = add_token(tokenb, db_conn_async.clone(), None).await;
+        let _resp = add_token(&tagged_delegation(tokenb), db_conn_async.clone(), None).await;
 
         let added_tokens = db_conn_async
             .call(move |conn| fetch_delegated_tokens(did, conn, Some(TokenType::Linked)))
@@ -1009,7 +1293,9 @@ mod tests {
         let db_conn = setup_db_conn_v2();
         let _user = create_dummy_user(&db_conn.common, None);
         let db_conn_async: tokio_rusqlite::Connection = db_conn.common.into();
-        let resp = add_token(token, db_conn_async.clone(), None).await;
+
+        let resp = add_token(&tagged_delegation(token), db_conn_async.clone(), None).await;
+
         assert!(resp.is_ok());
 
         let token_struct = resp.unwrap();
@@ -1018,7 +1304,8 @@ mod tests {
 
         let tokenb = "glhAUlzEEyhWb4rmH/P0tjNv0cdxjSpZ2c4KiNhgOyRp06Kfps9pmUowDtLXUi+cpqO78AO8zQGHeMZIxDU++oBADaJhaEg0Ae0B7QETcXN1Y2FuL2RsZ0AxLjAuMC1yYy4xp2NhdWR4IGRpZDpwbGM6bWJrNndnbXhpYXRvdHp5NWIzcTU3bmF3Y2NtZHEvcmVtb3RlX2luZmVyZW5jZWNleHAabKS2dGNpc3N4OGRpZDprZXk6ejZNa3FrUFlVM2VVU3M3UGc0TnNTVE5ibTloS1o0TVU5OTd3S0ZiQnd0OWdENWs1Y3BvbIBjc3VieDhkaWQ6a2V5Ono2TWtxa1BZVTNlVVNzN1BnNE5zU1ROYm05aEtaNE1VOTk3d0tGYkJ3dDlnRDVrNWVub25jZVDLlcBTLJtaix333xmQXf5E";
 
-        let _resp = add_token(tokenb, db_conn_async.clone(), None).await;
+        let _resp = add_token(&tagged_delegation(tokenb), db_conn_async.clone(), None).await;
+
         let added_tokens = db_conn_async
             .call(move |conn| fetch_delegated_tokens(did, conn, Some(TokenType::Peer)))
             .await
@@ -1060,7 +1347,10 @@ mod tests {
         let _user = create_dummy_user(&db.common, None);
         let db_conn: tokio_rusqlite::Connection = db.common.into();
 
-        let error = add_token(&token, db_conn.clone(), None).await.unwrap_err();
+        let error = add_token(&tagged_delegation(&token), db_conn.clone(), None)
+            .await
+            .unwrap_err();
+
         assert_eq!(error.to_string(), "Delegation token has expired or null");
         let saved_tokens = db_conn
             .call(|conn| fetch_tokens(conn, TokenQueryOptions::default()))
@@ -1091,7 +1381,10 @@ mod tests {
         let _user = create_dummy_user(&db.common, None);
         let db_conn: tokio_rusqlite::Connection = db.common.into();
 
-        let error = add_token(&token, db_conn.clone(), None).await.unwrap_err();
+        let error = add_token(&tagged_delegation(&token), db_conn.clone(), None)
+            .await
+            .unwrap_err();
+
         assert_eq!(error.to_string(), "Delegation token has expired or null");
         let saved_tokens = db_conn
             .call(|conn| fetch_tokens(conn, TokenQueryOptions::default()))
@@ -1126,19 +1419,10 @@ mod tests {
         let _delegation: Delegation<Ed25519Signature> =
             serde_ipld_dagcbor::from_slice(&token_delegated_in_bytes).unwrap();
 
-        let invocation_token = generate_invocation_token(
-            audience_signer,
-            vec![&token_delegated.token],
-            Capability::All,
-        )
-        .await
-        .unwrap();
-
-        let invocation_token_bytes = data_encoding::BASE64
-            .decode(invocation_token.as_bytes())
-            .unwrap();
-        let _inv: Invocation<Ed25519Signature> =
-            serde_ipld_dagcbor::from_slice(&invocation_token_bytes).unwrap();
+        let invocation_token =
+            generate_invocation_token(audience_signer, token_delegated, Capability::All)
+                .await
+                .unwrap();
 
         let inv = parse_invocation_token(&invocation_token).unwrap();
         assert!(
@@ -1185,19 +1469,10 @@ mod tests {
         let _delegation: Delegation<Ed25519Signature> =
             serde_ipld_dagcbor::from_slice(&token_delegated_in_bytes).unwrap();
 
-        let invocation_token = generate_invocation_token(
-            audience_signer,
-            vec![&token_delegated.token],
-            Capability::All,
-        )
-        .await
-        .unwrap();
-
-        let invocation_token_bytes = data_encoding::BASE64
-            .decode(invocation_token.as_bytes())
-            .unwrap();
-        let _inv: Invocation<Ed25519Signature> =
-            serde_ipld_dagcbor::from_slice(&invocation_token_bytes).unwrap();
+        let invocation_token =
+            generate_invocation_token(audience_signer, token_delegated, Capability::All)
+                .await
+                .unwrap();
 
         let inv = parse_invocation_token(&invocation_token).unwrap();
 
@@ -1214,7 +1489,11 @@ mod tests {
         let issued_signer = Ed25519Signer::import(&[80; 32]).await.unwrap();
         let audience_signer = Ed25519Signer::import(&[100; 32]).await.unwrap();
 
+        // let clarke_signer = Ed25519Signer::import(&[100; 32]).await.unwrap();
+
         let _user = create_dummy_user(&db_conn.common, None);
+        let db_conn_async: tokio_rusqlite::Connection = db_conn.common.into();
+
         let token_delegated = generate_delegation_token(
             issued_signer,
             TokenCreateRequest {
@@ -1226,40 +1505,62 @@ mod tests {
                 }),
                 expiration_from_now_secs: POWERLINE_EXPIRATION_SECS,
             },
-            db_conn.common.into(),
+            db_conn_async.clone(),
         )
         .await
         .unwrap();
 
-        let token_delegated_in_bytes = data_encoding::BASE64
-            .decode(token_delegated.token.clone().as_bytes())
+        let chain_str = token_delegated.encode_delegation_chain().unwrap();
+        let inspected = Token::inspect_delegation_chain(&chain_str).unwrap();
+        println!("{:#?}", inspected);
+        for (capability, expected_valid) in [
+            (
+                Capability::Sync(SyncCaps {
+                    session_ids: None,
+                    command: SyncCapsCommand::All,
+                }),
+                false,
+            ),
+            (
+                Capability::Sync(SyncCaps {
+                    session_ids: None,
+                    command: SyncCapsCommand::Pull,
+                }),
+                true,
+            ),
+            (Capability::All, false),
+        ] {
+            let invocation = generate_invocation_token(
+                audience_signer.clone(),
+                token_delegated.clone(),
+                capability,
+            )
+            .await
             .unwrap();
-        let delegation: Delegation<Ed25519Signature> =
-            serde_ipld_dagcbor::from_slice(&token_delegated_in_bytes).unwrap();
+            let chain = parse_invocation_token(&invocation).unwrap();
+            assert_eq!(
+                verify_invocation(chain, db_conn_async.clone())
+                    .await
+                    .is_ok(),
+                expected_valid
+            );
+        }
 
-        assert!(!is_valid_delegation_for_invocation_command(
-            &delegation,
-            &Capability::Sync(SyncCaps {
-                session_ids: None,
-                command: SyncCapsCommand::All
-            }),
-            &audience_signer.ed25519_did().to_string()
-        ));
-
-        assert!(is_valid_delegation_for_invocation_command(
-            &delegation,
-            &Capability::Sync(SyncCaps {
-                session_ids: None,
-                command: SyncCapsCommand::Pull
-            }),
-            &audience_signer.ed25519_did().to_string()
-        ));
-
-        assert!(!is_valid_delegation_for_invocation_command(
-            &delegation,
-            &Capability::All,
-            &audience_signer.ed25519_did().to_string()
-        ))
+        // let token_delegated_aud_clarke = generate_delegation_token(
+        //     audience_signer,
+        //     TokenCreateRequest {
+        //         aud_did: clarke_signer.ed25519_did().to_string(),
+        //         aud_nickname: None,
+        //         capability: Capability::Sync(SyncCaps {
+        //             session_ids: None,
+        //             command: SyncCapsCommand::Pull,
+        //         }),
+        //         expiration_from_now_secs: POWERLINE_EXPIRATION_SECS,
+        //     },
+        //     db_conn_async.clone(),
+        // )
+        // .await
+        // .unwrap();
     }
 
     #[tokio::test]
@@ -1299,7 +1600,7 @@ mod tests {
 
         let inv_token = generate_invocation_token(
             audience_signer,
-            vec![&token_delegated.token.clone()],
+            token_delegated,
             Capability::Sync(SyncCaps {
                 session_ids: None,
                 command: SyncCapsCommand::Pull,
