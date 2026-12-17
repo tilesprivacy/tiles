@@ -1,0 +1,101 @@
+name: Deploy Worker
+run-name: Deploy Worker @ ${{ inputs.commit || github.sha }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      commit:
+        description: Full commit SHA from main (leave blank for current main)
+        type: string
+        required: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: production-worker-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: github.ref == 'refs/heads/main'
+    runs-on: blacksmith-4vcpu-ubuntu-2404
+    outputs:
+      sha: ${{ steps.source.outputs.sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Select a main commit
+        id: source
+        shell: bash
+        env:
+          COMMIT: ${{ inputs.commit }}
+        run: |
+          sha=${COMMIT:-$GITHUB_SHA}
+          sha=${sha,,}
+          if [[ ! $sha =~ ^[0-9a-f]{40}$ ]] || ! git rev-list --first-parent "$GITHUB_SHA" | grep -Fx "$sha"; then
+            echo "::error::Use a full SHA from the first-parent history of main"
+            exit 1
+          fi
+          git checkout --detach "$sha"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+
+      - name: Test and build Worker
+        working-directory: crates/tiles-license/worker
+        run: |
+          cargo test --locked
+          cargo install worker-build --version 0.9.0 --locked
+          worker-build --release . -- --locked
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: worker-${{ steps.source.outputs.sha }}
+          path: crates/tiles-license/worker/build/
+          if-no-files-found: error
+
+  deploy:
+    needs: build
+    environment: Production
+    runs-on: blacksmith-2vcpu-ubuntu-2404
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: crates/tiles-license/worker/wrangler.jsonc
+          sparse-checkout-cone-mode: false
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: worker-${{ needs.build.outputs.sha }}
+          path: package/build
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Prepare production config from the dispatch commit
+        run: |
+          npm install --prefix "$RUNNER_TEMP/wrangler" wrangler@4.175.0
+          echo "$RUNNER_TEMP/wrangler/node_modules/.bin" >> "$GITHUB_PATH"
+          jq -e 'select(.env.production.name == "tiles-license") | del(.build)' \
+            crates/tiles-license/worker/wrangler.jsonc > package/wrangler.jsonc
+
+      - name: Upload and deploy the exact Worker version
+        working-directory: package
+        shell: bash
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          SOURCE_SHA: ${{ needs.build.outputs.sha }}
+          WRANGLER_SEND_METRICS: "false"
+          WRANGLER_WRITE_LOGS: "false"
+        run: |
+          : "${CLOUDFLARE_API_TOKEN:?missing Cloudflare deploy token}"
+          output=$(mktemp)
+          WRANGLER_OUTPUT_FILE_PATH="$output" wrangler versions upload \
+            --env production --strict --message "$SOURCE_SHA"
+          version=$(jq -er 'select(.type == "version-upload" and .worker_name == "tiles-license") | .version_id' "$output")
+          [[ $version =~ ^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$ ]]
+          wrangler versions deploy "$version@100%" --env production --yes
