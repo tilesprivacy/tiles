@@ -120,9 +120,41 @@ const COMMON_MIGRATION_ARRAY: &[M] = &[
         CREATE UNIQUE INDEX user_name_unique_idx ON users(username);
         ",
     ),
+    M::up(
+        "DROP TABLE licenses;
+        CREATE TABLE licenses (
+            issuer TEXT NOT NULL,
+            did TEXT NOT NULL,
+            token TEXT NOT NULL,
+            keys TEXT NOT NULL, -- issuer's public keys for offline signature verification
+            PRIMARY KEY (issuer, did)
+        );",
+    )
+    .down(
+        "DROP TABLE licenses;
+        CREATE TABLE licenses (
+            key TEXT PRIMARY KEY,
+            polar_status TEXT NOT NULL,
+            active INTEGER NOT NULL,
+            activation_id TEXT NOT NULL,
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL
+        );",
+    ),
+    // keep the generation even when the grant is gone
+    M::up(
+        "CREATE TABLE license_generations (
+            issuer TEXT NOT NULL,
+            did TEXT NOT NULL,
+            generation INTEGER NOT NULL,
+            PRIMARY KEY (issuer, did)
+        );",
+    )
+    .down("DROP TABLE license_generations;"),
 ];
 
-const COMMON_MIGRATIONS: Migrations = Migrations::from_slice(COMMON_MIGRATION_ARRAY);
+pub(in crate::core) const COMMON_MIGRATIONS: Migrations =
+    Migrations::from_slice(COMMON_MIGRATION_ARRAY);
 
 const CHATS_MIGRATION_ARRAY: &[M] = &[
     M::up(
@@ -307,6 +339,42 @@ mod tests {
     fn migrations_test() {
         assert!(COMMON_MIGRATIONS.validate().is_ok());
         assert!(CHATS_MIGRATIONS.validate().is_ok());
+    }
+
+    #[test]
+    fn license_rollback_recreates_an_empty_table() -> Result<()> {
+        let mut db = Connection::open_in_memory()?;
+        COMMON_MIGRATIONS.to_version(&mut db, 6)?;
+        db.execute(
+            "INSERT INTO licenses VALUES ('old', 'active', 1, 'id', 1, 1)",
+            [],
+        )?;
+        COMMON_MIGRATIONS.to_latest(&mut db)?;
+        assert!(!db.table_exists(None, "licenses_legacy")?);
+        assert!(!db.prepare("SELECT 1 FROM licenses")?.exists([])?);
+
+        db.execute_batch(
+            "INSERT INTO users (id, user_id, account_type) VALUES ('a', 'b', 'local');
+             INSERT INTO licenses VALUES ('issuer', 'did', 'token', 'keys');
+             INSERT INTO license_generations VALUES ('issuer', 'did', 1);",
+        )?;
+        COMMON_MIGRATIONS.to_version(&mut db, 6)?;
+        Migrations::from_slice(&COMMON_MIGRATION_ARRAY[..6]).to_latest(&mut db)?;
+        assert!(
+            db.prepare("SELECT 1 FROM users WHERE id = 'a'")?
+                .exists([])?
+        );
+        assert!(
+            !db.prepare("SELECT activation_id FROM licenses")?
+                .exists([])?
+        );
+        COMMON_MIGRATIONS.to_latest(&mut db)?;
+        assert!(!db.prepare("SELECT 1 FROM licenses")?.exists([])?);
+        assert!(
+            !db.prepare("SELECT 1 FROM license_generations")?
+                .exists([])?
+        );
+        Ok(())
     }
 
     #[test]
