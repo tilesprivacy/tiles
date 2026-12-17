@@ -1,6 +1,9 @@
 mod plans;
 
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{Arc, LazyLock},
+    time::Duration,
+};
 
 use axum::{
     Router,
@@ -9,7 +12,7 @@ use axum::{
     response::IntoResponse,
     routing::{get, post},
 };
-use iroh::{RelayConfig, RelayUrl};
+use iroh::{RelayMap, RelayUrl};
 use jiff::Timestamp;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -30,14 +33,31 @@ const WORKER: &str = if cfg!(any(debug_assertions, test)) {
         None => "",
     }
 };
-const RELAY: &str = if cfg!(any(debug_assertions, test)) {
-    "https://relay-sandbox.tiles.run"
-} else {
-    match option_env!("TILES_RELAY_URL") {
-        Some(url) => url,
-        None => "",
-    }
-};
+static RELAYS: LazyLock<Vec<RelayUrl>> = LazyLock::new(|| {
+    relay_urls(if cfg!(any(debug_assertions, test)) {
+        "https://relay-sandbox.tiles.run"
+    } else {
+        option_env!("TILES_RELAY_URLS").unwrap_or_default()
+    })
+});
+
+fn relay_urls(urls: &str) -> Vec<RelayUrl> {
+    urls.split(',')
+        .enumerate()
+        .filter_map(|(i, entry)| {
+            let entry = entry.trim();
+            if entry.starts_with("https://")
+                && let Ok(url) = entry.parse::<RelayUrl>()
+                && url.username().is_empty()
+                && url.password().is_none()
+            {
+                return Some(url);
+            }
+            log::warn!("skipping invalid TILES_RELAY_URLS entry {}", i + 1);
+            None
+        })
+        .collect()
+}
 
 pub(super) fn router() -> Router<Arc<AppState>> {
     Router::new()
@@ -66,7 +86,7 @@ fn failure(err: anyhow::Error) -> AppError {
 }
 
 pub(super) async fn open(db: &tokio_rusqlite::Connection) -> Result<Arc<License>, AppError> {
-    if WORKER.is_empty() || !RELAY.starts_with("https://") || RELAY.parse::<RelayUrl>().is_err() {
+    if WORKER.is_empty() || RELAYS.is_empty() {
         return Err(unavailable());
     }
     let secret = db
@@ -163,14 +183,14 @@ async fn status(State(state): State<Arc<AppState>>) -> Result<impl IntoResponse,
     Ok(ApiResponse::success(data))
 }
 
-pub(super) async fn relay(state: &AppState) -> Option<(RelayConfig, Claims)> {
+pub(super) async fn relay(state: &AppState) -> Option<(RelayMap, Claims)> {
     let license = state.license.borrow().clone()?;
     let (token, claims) = license.cached().await.ok()??;
     if !claims.entitlements.contains(&Entitlement::PlusRelay) {
         return None;
     }
-    let url = RELAY.parse::<RelayUrl>().ok()?;
-    Some((RelayConfig::from(url).with_auth_token(token), claims))
+    let relays = RelayMap::from_iter(RELAYS.iter().cloned());
+    Some((relays.with_auth_token(token), claims))
 }
 
 async fn update(state: &AppState) -> Option<Duration> {
@@ -251,6 +271,16 @@ mod tests {
         Ok(serde_json::from_slice(&body)?)
     }
 
+    #[test]
+    fn skips_invalid_relays_without_losing_other_regions() {
+        let urls = relay_urls(
+            "https://us.test, http://insecure.test, https://eu.test, bad, https://sg.test",
+        );
+        let hosts: Vec<_> = urls.iter().filter_map(|url| url.host_str()).collect();
+        assert_eq!(hosts, ["us.test", "eu.test", "sg.test"]);
+        assert!(relay_urls(",https://,https://user@host.test").is_empty());
+    }
+
     #[tokio::test]
     async fn tilekit_rotates_and_clears_the_relay_token() -> Result<()> {
         let server = MockServer::start().await;
@@ -263,8 +293,10 @@ mod tests {
         reply(&server, "/v1/license/activate", issued(&license, "one", 0)?).await;
         let data = call(&app, "activate", 200).await?;
         assert_eq!(data["data"]["entitlements"], json!(["plus:relay"]));
-        let (config, claims) = relay(&state).await.unwrap();
-        assert_eq!(config.url, RELAY.parse()?);
+        let (relays, claims) = relay(&state).await.unwrap();
+        let sandbox = "https://relay-sandbox.tiles.run".parse()?;
+        assert_eq!(relays.len(), 1);
+        let config = relays.get(&sandbox).unwrap();
         assert!(config.auth_token.is_some());
 
         reply(&server, "/v1/license/status", ok(json!({
@@ -284,7 +316,7 @@ mod tests {
         call(&app, "refresh", 200).await?;
         let (fresh, rotated) = relay(&state).await.unwrap();
         assert_ne!(claims.jti, rotated.jti);
-        assert!(config.auth_token != fresh.auth_token);
+        assert!(config.auth_token != fresh.get(&sandbox).unwrap().auth_token);
 
         reply(
             &server,
