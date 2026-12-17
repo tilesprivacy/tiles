@@ -99,3 +99,24 @@ jobs:
           version=$(jq -er 'select(.type == "version-upload" and .worker_name == "tiles-license") | .version_id' "$output")
           [[ $version =~ ^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$ ]]
           wrangler versions deploy "$version@100%" --env production --yes
+
+      - name: Verify the production domain and cleanup schedule
+        working-directory: package
+        shell: bash
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+        run: |
+          # triggers are provisioned separately, the deployment token has no zone access
+          curl -fsS --max-time 10 --retry 3 https://license.tiles.run/.well-known/tiles-licensing-keys.json |
+            jq -e --slurpfile config wrangler.jsonc '
+              $config[0].env.production.vars as $vars |
+              . == ($vars.PASETO_PUBLIC_KEYS_JSON | fromjson) and
+              any(.keys[]; .status == "active" and .kid == $vars.PASETO_ACTIVE_KID)'
+          account=$(jq -er '.account_id' wrangler.jsonc)
+          printf 'Authorization: Bearer %s\n' "$CLOUDFLARE_API_TOKEN" |
+            curl -fsS --max-time 10 --header @- \
+              "https://api.cloudflare.com/client/v4/accounts/$account/workers/scripts/tiles-license/schedules" |
+            jq -e --slurpfile config wrangler.jsonc '
+              $config[0] as $cfg |
+              .success and ([.result.schedules[].cron] | sort) ==
+                (($cfg.env.production.triggers // $cfg.triggers).crons | sort)'
