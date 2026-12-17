@@ -1,0 +1,86 @@
+#cloud-config
+packages: [polkitd]
+
+users:
+  - default
+  - name: tiles-deploy
+    lock_passwd: true
+    shell: /bin/sh
+    ssh_authorized_keys:
+      - 'restrict,command="/usr/local/bin/tiles-deploy" __DEPLOY_PUBLIC_KEY__'
+
+write_files:
+  - path: /etc/polkit-1/rules.d/50-tiles-relay.rules
+    defer: true
+    content: |
+      polkit.addRule(function(action, subject) {
+          if (subject.user === "tiles-deploy" &&
+              action.id === "org.freedesktop.systemd1.manage-units" &&
+              action.lookup("unit") === "tiles-relay.service" &&
+              action.lookup("verb") === "restart") {
+              return polkit.Result.YES;
+          }
+      });
+
+  - path: /usr/local/bin/tiles-deploy
+    permissions: '0755'
+    content: |
+      #!/bin/bash
+      set -euo pipefail
+      test -f /etc/tiles-relay.env
+      cd /opt/tiles-relay
+      exec 9<.
+      flock -n 9
+      if [[ ${SSH_ORIGINAL_COMMAND:-} =~ ^deploy\ ([a-f0-9]{64})$ ]]; then
+          trap 'rm -f incoming' EXIT
+          ulimit -f 65536
+          cat > incoming
+          test -s incoming
+          echo "${BASH_REMATCH[1]}  incoming" | sha256sum --check --status
+          cmp -s incoming current && exit 0
+          chmod 755 incoming
+          if [[ -f current && ! current -ef previous ]]; then
+              ln -f current previous
+          fi
+          mv -f incoming current
+      elif [[ ${SSH_ORIGINAL_COMMAND:-} == rollback ]]; then
+          mv -f previous current
+      else
+          exit 2
+      fi
+      systemctl --no-ask-password restart tiles-relay.service
+
+  - path: /etc/systemd/system/tiles-relay.service
+    content: |
+      [Unit]
+      Description=Tiles relay
+      Wants=network-online.target
+      After=network-online.target
+      ConditionFileIsExecutable=/opt/tiles-relay/current
+      ConditionPathExists=/etc/tiles-relay.env
+
+      [Service]
+      DynamicUser=yes
+      StateDirectory=tiles-relay
+      StateDirectoryMode=0700
+      CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+      AmbientCapabilities=CAP_NET_BIND_SERVICE
+      Environment=TILES_RELAY_HOSTNAME=%l.tiles.run
+      Environment=TILES_RELAY_CERT_DIR=/var/lib/tiles-relay
+      Environment=TILES_RELAY_HTTP_ADDR=[::]:80
+      Environment=TILES_RELAY_HTTPS_ADDR=[::]:443
+      Environment=TILES_RELAY_QUIC_ADDR=[::]:7842
+      Environment=TILES_RELAY_METRICS_ADDR=127.0.0.1:9090
+      Environment=TILES_RELAY_ACCESS_URL=https://license.tiles.run/v1/relay/access
+      Environment=TILES_RELAY_BATCH_URL=https://license.tiles.run/v1/relay/access/batch
+      EnvironmentFile=/etc/tiles-relay.env
+      ExecStart=/opt/tiles-relay/current
+      Restart=on-failure
+      RestartSec=15s
+
+      [Install]
+      WantedBy=multi-user.target
+
+runcmd:
+  - [install, -d, -o, tiles-deploy, -m, '0755', /opt/tiles-relay]
+  - [systemctl, enable, tiles-relay.service]
