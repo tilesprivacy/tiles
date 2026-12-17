@@ -327,8 +327,12 @@ impl License {
         Ok(None)
     }
 
+    pub(crate) fn changes(&self) -> watch::Receiver<()> {
+        self.changed.subscribe()
+    }
+
     pub async fn run(&self) {
-        let mut changed = self.changed.subscribe();
+        let mut changed = self.changes();
         loop {
             let delay = match self.refresh_due().await {
                 Ok(None) => {
@@ -353,7 +357,7 @@ impl License {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::core::storage::db::COMMON_MIGRATIONS;
     use std::collections::HashSet;
@@ -372,13 +376,13 @@ mod tests {
         iroh::SecretKey::from_bytes(&[7; 32])
     }
 
-    fn client(server: &MockServer) -> Result<License> {
+    pub(crate) fn client(server: &MockServer) -> Result<License> {
         let mut db = rusqlite::Connection::open_in_memory()?;
         COMMON_MIGRATIONS.to_latest(&mut db)?;
         License::new(&server.uri(), &device_key(), db.into())
     }
 
-    async fn reply(server: &MockServer, route: &str, response: ResponseTemplate) {
+    pub(crate) async fn reply(server: &MockServer, route: &str, response: ResponseTemplate) {
         Mock::given(path(route))
             .respond_with(response)
             .up_to_n_times(1)
@@ -387,11 +391,11 @@ mod tests {
             .await;
     }
 
-    fn ok(body: Value) -> ResponseTemplate {
+    pub(crate) fn ok(body: Value) -> ResponseTemplate {
         ResponseTemplate::new(200).set_body_json(body)
     }
 
-    async fn keys(server: &MockServer, kid: &str) {
+    pub(crate) async fn keys(server: &MockServer, kid: &str) {
         reply(
             server,
             KEYS,
@@ -420,7 +424,7 @@ mod tests {
         )?)
     }
 
-    fn issued(license: &License, kid: &str, age: i64) -> Result<ResponseTemplate> {
+    pub(crate) fn issued(license: &License, kid: &str, age: i64) -> Result<ResponseTemplate> {
         let token = token(license, kid, age)?;
         Ok(ok(json!({"token": token})))
     }

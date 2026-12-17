@@ -1,0 +1,23 @@
+info:
+  name: activate
+  type: http
+  seq: 2
+
+http:
+  method: POST
+  url: "{{tilekit_base_url}}/license/activate"
+  body:
+    type: json
+    data: |-
+      {
+        "license_key": "{{license_key}}",
+        "device_label": "desktop"
+      }
+  auth: inherit
+
+settings:
+  encodeUrl: true
+  timeout: 0
+  followRedirects: false
+  maxRedirects: 5
+  forwardAuthorizationHeader: false

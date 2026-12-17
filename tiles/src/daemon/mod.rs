@@ -66,6 +66,7 @@ pub mod authz;
 pub mod config;
 pub mod engine;
 mod job;
+mod license;
 pub mod model;
 pub mod net;
 pub mod server;
@@ -98,6 +99,7 @@ pub struct AppState {
     pub web_ui: web::WebUiState,
     pub models: model::Models,
     pub engines: Arc<engine::Engines>,
+    license: watch::Sender<Option<Arc<crate::core::license::License>>>,
     pub network_state: AsyncRwLock<Option<NetworkState>>,
     pub async_db_conn: AsyncRwLock<DbconnAsync>,
 }
@@ -139,6 +141,7 @@ impl AppState {
                 )
                 .expect("test engines"),
             ),
+            license: watch::Sender::new(None),
             network_state: None.into(),
             async_db_conn: AsyncRwLock::new(setup_db_conn_v2_async()),
         }
@@ -159,6 +162,7 @@ pub enum AppError {
     UnsupportedMediaType(String),
     ServiceUnavailable(String),
     InsufficientStorage(String),
+    License(StatusCode, String),
 }
 impl AppError {
     fn parts(self) -> (StatusCode, String) {
@@ -175,6 +179,7 @@ impl AppError {
             Self::UnsupportedMediaType(e) => (StatusCode::UNSUPPORTED_MEDIA_TYPE, e),
             Self::ServiceUnavailable(e) => (StatusCode::SERVICE_UNAVAILABLE, e),
             Self::InsufficientStorage(e) => (StatusCode::INSUFFICIENT_STORAGE, e),
+            Self::License(status, code) => (status, code),
         }
     }
 
@@ -311,6 +316,7 @@ fn tilekit_router() -> Router<Arc<AppState>> {
         .merge(agent_router())
         .merge(server_router())
         .merge(account_router())
+        .merge(license::router())
         .merge(session_router())
         .merge(atproto_router())
         .merge(model_router())
@@ -515,6 +521,7 @@ pub async fn start_server(port: Option<u32>) -> Result<()> {
         web_ui: web_ui_state,
         models,
         engines,
+        license: watch::Sender::new(None),
         network_state: None.into(),
         async_db_conn: AsyncRwLock::new(async_db_conn),
     };
@@ -528,6 +535,7 @@ pub async fn start_server(port: Option<u32>) -> Result<()> {
 
     info!("Daemon server started at {}", dyn_port);
 
+    tokio::spawn(license::run(shared_state.clone()));
     tokio::spawn(net::start_network_on_boot(shared_state.clone()));
 
     tokio::spawn(engine::on_daemon_start(shared_state.engines.clone()));
@@ -892,6 +900,9 @@ mod tests {
         for path in [
             "/shutdown",
             "/v1/tilekit/model/load",
+            "/v1/tilekit/license/activate",
+            "/v1/tilekit/license/refresh",
+            "/v1/tilekit/license/deactivate",
             "/v1/tilekit/net/inference/share",
             "/v1/tilekit/net/inference/unshare",
             "/v1/tilekit/net/inference/connect",

@@ -578,7 +578,10 @@ async fn verify_invocation_token(auth_token: &str, msg: &NetworkMessage) -> Resu
 }
 
 /// Creats an Iroh endpoint. All the tiles communication references this endpoint
-pub async fn create_endpoint(user: &account::local::User) -> Result<Endpoint> {
+pub async fn create_endpoint(
+    user: &account::local::User,
+    relay: iroh::RelayMode,
+) -> Result<Endpoint> {
     info!("Creating endpoint for {}", user.user_id);
     let usr_data = EndpointUserData::new(
         &user.user_id,
@@ -586,17 +589,12 @@ pub async fn create_endpoint(user: &account::local::User) -> Result<Endpoint> {
     );
     let secret_key = get_app_secret_key(&user.user_id)?;
     let endpoint = Endpoint::builder(presets::N0)
+        .relay_mode(relay)
         .user_data_for_address_lookup(UserData::try_from(usr_data.to_string())?)
         .secret_key(secret_key)
         .bind()
         .await
         .map_err(<BindError as Into<anyhow::Error>>::into)?;
-    if tokio::time::timeout(Duration::from_secs(API_TIMEOUT as u64), endpoint.online())
-        .await
-        .is_err()
-    {
-        log::warn!("Not online, creating endpoint without relay")
-    };
     log::info!("creating endpoint::Endpoint addr: {:?}", endpoint.addr());
     Ok(endpoint)
 }
