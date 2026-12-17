@@ -595,12 +595,6 @@ pub async fn create_endpoint(
         .bind()
         .await
         .map_err(<BindError as Into<anyhow::Error>>::into)?;
-    if tokio::time::timeout(Duration::from_secs(API_TIMEOUT as u64), endpoint.online())
-        .await
-        .is_err()
-    {
-        log::warn!("Not online, creating endpoint without relay")
-    };
     log::info!("creating endpoint::Endpoint addr: {:?}", endpoint.addr());
     Ok(endpoint)
 }

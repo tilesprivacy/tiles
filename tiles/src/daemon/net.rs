@@ -40,6 +40,8 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 pub const API_TIMEOUT: u16 = 30;
+const DEV_RELAYS: bool = cfg!(all(debug_assertions, not(test)));
+
 #[derive(Debug, Clone)]
 pub struct NetworkState {
     pub is_endpoint_running: bool,
@@ -153,6 +155,16 @@ async fn start_network(State(state): State<Arc<AppState>>) -> Result<impl IntoRe
     }))
 }
 
+async fn wait_for_relay(endpoint: &Endpoint, license_id: Option<Uuid>) -> Result<(), AppError> {
+    // iroh's online() waits forever without a relay
+    if DEV_RELAYS || license_id.is_some() {
+        tokio::time::timeout(Duration::from_secs(API_TIMEOUT as u64), endpoint.online())
+            .await
+            .map_err(|_| AppError::RequestTimeout)?;
+    }
+    Ok(())
+}
+
 async fn start(
     state: &AppState,
     relay: Option<(RelayConfig, Claims)>,
@@ -166,11 +178,15 @@ async fn start(
         Some((config, claims)) if claims.sub == user.user_id => {
             (RelayMode::Custom(config.into()), Some(claims.jti))
         }
-        _ => (default_relay_mode(), None),
+        _ if DEV_RELAYS => (default_relay_mode(), None),
+        _ => (RelayMode::Disabled, None),
     };
     let endpoint = create_endpoint(&user, mode)
         .await
         .map_err(|e| AppError::CannotProcess(e.to_string()))?;
+    if wait_for_relay(&endpoint, license_id).await.is_err() {
+        log::warn!("relay timed out, continuing with direct connections");
+    }
 
     let (api_resp_sendx, mut api_resp_recvx) = mpsc::channel::<NetworkApiEvent>(10);
 
@@ -474,7 +490,7 @@ async fn share_remote_inference_ready(
     state: Arc<AppState>,
     params: ShareRemoteInferenceParams,
 ) -> Result<impl IntoResponse, AppError> {
-    let (endpoint, inference) = {
+    let (endpoint, inference, license_id) = {
         let network_state = state.network_state.read().await;
         let net_state = network_state.as_ref().ok_or_else(|| {
             AppError::ServiceUnavailable("Network not up, please start network".to_string())
@@ -487,19 +503,11 @@ async fn share_remote_inference_ready(
         (
             net_state.endpoint.clone(),
             Arc::clone(&net_state.remote_inference),
+            net_state.license_id,
         )
     };
 
-    match tokio::time::timeout(Duration::from_secs(API_TIMEOUT as u64), endpoint.online()).await {
-        Ok(_) => (),
-        Err(err) => {
-            log::error!(
-                "Error due to timeout waiting for endpoint to be online, reason {:?}",
-                err
-            );
-            return Err(AppError::RequestTimeout);
-        }
-    };
+    wait_for_relay(&endpoint, license_id).await?;
     let addr = endpoint.addr();
     log::info!("addr {:?}", addr);
     // This is to make sure we are dealing with the same remote inference clone after the endpoint online check
@@ -728,6 +736,9 @@ mod tests {
         assert!(network.is_endpoint_running);
         assert!(network.license_id.is_none());
         assert!(!network.endpoint.is_closed());
+        for url in default_relay_mode().relay_map().urls::<Vec<_>>() {
+            assert!(network.endpoint.remove_relay(&url).await.is_none());
+        }
     }
 
     #[tokio::test]
