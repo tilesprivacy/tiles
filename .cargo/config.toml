@@ -1,0 +1,3 @@
+[env]
+TILES_LICENSE_URL = "https://license.tiles.run"
+TILES_RELAY_URLS = "https://relay1.tiles.run,https://relay2.tiles.run,https://relay3.tiles.run"

@@ -1,0 +1,118 @@
+name: Deploy Relay
+run-name: Deploy Relay @ ${{ inputs.commit || github.sha }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      commit:
+        description: Full commit SHA from main (leave blank for current main)
+        type: string
+        required: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: production-relay-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: github.ref == 'refs/heads/main'
+    runs-on: blacksmith-4vcpu-ubuntu-2404
+    outputs:
+      sha: ${{ steps.source.outputs.sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Select a main commit
+        id: source
+        shell: bash
+        env:
+          COMMIT: ${{ inputs.commit }}
+        run: |
+          sha=${COMMIT:-$GITHUB_SHA}
+          sha=${sha,,}
+          if [[ ! $sha =~ ^[0-9a-f]{40}$ ]] || ! git rev-list --first-parent "$GITHUB_SHA" | grep -Fx "$sha"; then
+            echo "::error::Use a full SHA from the first-parent history of main"
+            exit 1
+          fi
+          git checkout --detach "$sha"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+
+      - name: Test and build relay
+        run: |
+          cargo test --locked -p tiles-license-core -p tiles-relay
+          cargo build --locked --profile relay -p tiles-relay
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: relay-${{ steps.source.outputs.sha }}
+          path: target/relay/tiles-relay
+          if-no-files-found: error
+
+  deploy:
+    name: Deploy to ${{ matrix.host }}
+    needs: build
+    environment: Production
+    runs-on: blacksmith-2vcpu-ubuntu-2404
+    strategy:
+      fail-fast: true
+      max-parallel: 1
+      matrix:
+        include:
+          - host: relay1.tiles.run
+            ip: 104.248.121.214
+            key: RELAY1_SSH_KEY
+            host_key: AAAAC3NzaC1lZDI1NTE5AAAAIMbNQHsRvbiYCgUvJs8IPWL1l+h50MSyMBx5Ni5RFcPy
+          - host: relay2.tiles.run
+            ip: 138.197.187.47
+            key: RELAY2_SSH_KEY
+            host_key: AAAAC3NzaC1lZDI1NTE5AAAAIMOa/LUqhY/DBmQGce6xfxhGOvOuTPCyHc9tEpiAx1hw
+          - host: relay3.tiles.run
+            ip: 165.22.106.30
+            key: RELAY3_SSH_KEY
+            host_key: AAAAC3NzaC1lZDI1NTE5AAAAIBADr7n4gcUkQTfSobm2EOb0+CTMK9utVAqVaN0afgCB
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: relay-${{ needs.build.outputs.sha }}
+
+      - name: Check the licensing keys before restarting a relay
+        shell: bash
+        run: |
+          curl -fsS --max-time 15 https://license.tiles.run/.well-known/tiles-licensing-keys.json |
+            jq -e 'any(.keys[]; .status == "active")'
+
+      - name: Check relay authorization and install the verified binary
+        shell: bash
+        env:
+          IP: ${{ matrix.ip }}
+          HOST_KEY: ${{ matrix.host_key }}
+          SSH_KEY: ${{ secrets[matrix.key] }}
+        run: |
+          umask 077
+          dir=$(mktemp -d)
+          trap 'rm -rf "$dir"' EXIT
+          printf '%s\n' "${SSH_KEY:?missing deploy key}" > "$dir/key"
+          unset SSH_KEY
+          printf '%s ssh-ed25519 %s\n' "$IP" "$HOST_KEY" > "$dir/known_hosts"
+          digest=$(sha256sum tiles-relay | cut -d' ' -f1)
+          echo "$digest  requested"
+          running=$(ssh -i "$dir/key" -o BatchMode=yes -o IdentitiesOnly=yes -o ConnectTimeout=15 \
+            -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$dir/known_hosts" \
+            "tiles-deploy@$IP" "deploy-checked $digest" < tiles-relay)
+          [[ $running == "$digest" ]]
+
+      - name: Verify relay health
+        shell: bash
+        env:
+          HOST: ${{ matrix.host }}
+          IP: ${{ matrix.ip }}
+        run: |
+          curl --fail --silent --show-error --retry 12 --retry-all-errors --retry-delay 5 \
+            --max-time 10 --resolve "$HOST:443:$IP" "https://$HOST/healthz" |
+            jq -e '.status == "ok"'

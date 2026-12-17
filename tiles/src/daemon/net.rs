@@ -28,7 +28,7 @@ use axum::{
 };
 use axum_macros::debug_handler;
 use futures_util::StreamExt;
-use iroh::{Endpoint, RelayConfig, RelayMode, endpoint::default_relay_mode};
+use iroh::{Endpoint, RelayMap, RelayMode, endpoint::default_relay_mode};
 use iroh_blobs::store::mem::MemStore;
 use iroh_gossip::Gossip;
 use serde::{Deserialize, Serialize};
@@ -167,7 +167,7 @@ async fn wait_for_relay(endpoint: &Endpoint, license_id: Option<Uuid>) -> Result
 
 async fn start(
     state: &AppState,
-    relay: Option<(RelayConfig, Claims)>,
+    relay: Option<(RelayMap, Claims)>,
 ) -> Result<NetworkState, AppError> {
     let db = state.async_db_conn.read().await.common.clone();
     let user = db
@@ -175,8 +175,8 @@ async fn start(
         .await
         .map_err(|err| AppError::NotFound(err.to_string()))?;
     let (mode, license_id) = match relay {
-        Some((config, claims)) if claims.sub == user.user_id => {
-            (RelayMode::Custom(config.into()), Some(claims.jti))
+        Some((relays, claims)) if claims.sub == user.user_id => {
+            (RelayMode::Custom(relays), Some(claims.jti))
         }
         _ if DEV_RELAYS => (default_relay_mode(), None),
         _ => (RelayMode::Disabled, None),
@@ -239,7 +239,7 @@ async fn stop(network: &mut NetworkState) {
 
 pub(super) async fn update_relay(
     state: &AppState,
-    relay: Option<(RelayConfig, Claims)>,
+    relay: Option<(RelayMap, Claims)>,
 ) -> Result<(), AppError> {
     let mut slot = state.network_state.write().await;
     let Some(network) = slot.as_mut() else {
