@@ -1,5 +1,5 @@
 #cloud-config
-packages: [polkitd]
+packages: [polkitd, curl, jq]
 
 users:
   - default
@@ -14,13 +14,46 @@ write_files:
     defer: true
     content: |
       polkit.addRule(function(action, subject) {
-          if (subject.user === "tiles-deploy" &&
-              action.id === "org.freedesktop.systemd1.manage-units" &&
-              action.lookup("unit") === "tiles-relay.service" &&
-              action.lookup("verb") === "restart") {
+          if (subject.user !== "tiles-deploy" ||
+              action.id !== "org.freedesktop.systemd1.manage-units") return;
+          const unit = action.lookup("unit");
+          const verb = action.lookup("verb");
+          if ((unit === "tiles-relay.service" && verb === "restart") ||
+              (unit === "tiles-relay-check.service" && verb === "start")) {
               return polkit.Result.YES;
           }
       });
+
+  - path: /etc/tiles-relay-urls.env
+    content: |
+      TILES_RELAY_ACCESS_URL=https://license.tiles.run/v1/relay/access
+      TILES_RELAY_BATCH_URL=https://license.tiles.run/v1/relay/access/batch
+
+  - path: /usr/local/bin/tiles-relay-check
+    permissions: '0755'
+    content: |
+      #!/bin/bash
+      set -euo pipefail
+      # unlicensed ed25519 public key, private key discarded
+      id=3eda2f4e544323845b6229ddd7d850a47578dd380d01a9174cb60d33f8c8fa92
+      post() {
+          printf 'Authorization: Bearer %s\n' "${TILES_RELAY_TOKEN:?}" |
+              curl -q -sS --max-time 10 --proto '=https' --header @- --request POST \
+                  --write-out '\n%{http_code}\n' "$@"
+      }
+      post "$TILES_RELAY_ACCESS_URL" -H "x-iroh-endpoint-id: $id" |
+          jq -es 'length == 2 and .[1] == 404 and .[0].error.code == "device_not_activated"'
+      post "$TILES_RELAY_BATCH_URL" --json "{\"endpoint_ids\":[\"$id\"]}" |
+          jq -es --arg id "$id" 'length == 2 and .[1] == 200 and .[0].revoked == [$id]'
+
+  - path: /etc/systemd/system/tiles-relay-check.service
+    content: |
+      [Service]
+      Type=oneshot
+      DynamicUser=yes
+      EnvironmentFile=/etc/tiles-relay-urls.env
+      EnvironmentFile=/etc/tiles-relay.env
+      ExecStart=/usr/local/bin/tiles-relay-check
 
   - path: /usr/local/bin/tiles-deploy
     permissions: '0755'
@@ -31,24 +64,44 @@ write_files:
       cd /opt/tiles-relay
       exec 9<.
       flock -n 9
-      if [[ ${SSH_ORIGINAL_COMMAND:-} =~ ^deploy\ ([a-f0-9]{64})$ ]]; then
+      matches() {
+          echo "$1  $2" | sha256sum --check --status
+      }
+      if [[ ${SSH_ORIGINAL_COMMAND:-} =~ ^deploy-checked\ ([a-f0-9]{64})$ ]]; then
+          target=${BASH_REMATCH[1]}
           trap 'rm -f incoming' EXIT
           ulimit -f 65536
           cat > incoming
           test -s incoming
-          echo "${BASH_REMATCH[1]}  incoming" | sha256sum --check --status
-          cmp -s incoming current && exit 0
-          chmod 755 incoming
-          if [[ -f current && ! current -ef previous ]]; then
-              ln -f current previous
+          matches "$target" incoming
+          systemctl --no-ask-password start tiles-relay-check.service
+          if ! cmp -s incoming current; then
+              chmod 755 incoming
+              if [[ -f current && ! current -ef previous ]]; then
+                  ln -f current previous
+              fi
+              mv -f incoming current
           fi
-          mv -f incoming current
-      elif [[ ${SSH_ORIGINAL_COMMAND:-} == rollback ]]; then
-          mv -f previous current
+          if [[ -f previous ]]; then
+              sha256sum previous >&2
+          fi
+      elif [[ ${SSH_ORIGINAL_COMMAND:-} =~ ^rollback\ ([a-f0-9]{64})\ ([a-f0-9]{64})$ ]]; then
+          from=${BASH_REMATCH[1]}
+          target=${BASH_REMATCH[2]}
+          if matches "$from" current && matches "$target" previous; then
+              mv --exchange --no-copy current previous
+          else
+              # a retry after the swap must still match both releases
+              matches "$target" current
+              matches "$from" previous
+          fi
       else
           exit 2
       fi
+      matches "$target" current
       systemctl --no-ask-password restart tiles-relay.service
+      systemctl is-active --quiet tiles-relay.service
+      echo "$target"
 
   - path: /etc/systemd/system/tiles-relay.service
     content: |
@@ -60,6 +113,7 @@ write_files:
       ConditionPathExists=/etc/tiles-relay.env
 
       [Service]
+      Type=exec
       DynamicUser=yes
       StateDirectory=tiles-relay
       StateDirectoryMode=0700
@@ -71,10 +125,10 @@ write_files:
       Environment=TILES_RELAY_HTTPS_ADDR=[::]:443
       Environment=TILES_RELAY_QUIC_ADDR=[::]:7842
       Environment=TILES_RELAY_METRICS_ADDR=127.0.0.1:9090
-      Environment=TILES_RELAY_ACCESS_URL=https://license.tiles.run/v1/relay/access
-      Environment=TILES_RELAY_BATCH_URL=https://license.tiles.run/v1/relay/access/batch
+      EnvironmentFile=/etc/tiles-relay-urls.env
       EnvironmentFile=/etc/tiles-relay.env
       ExecStart=/opt/tiles-relay/current
+      ExecStartPost=/usr/bin/test /proc/${MAINPID}/exe -ef /opt/tiles-relay/current
       Restart=on-failure
       RestartSec=15s
 

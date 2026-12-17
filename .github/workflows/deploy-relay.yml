@@ -87,7 +87,7 @@ jobs:
           curl -fsS --max-time 15 https://license.tiles.run/.well-known/tiles-licensing-keys.json |
             jq -e 'any(.keys[]; .status == "active")'
 
-      - name: Install relay
+      - name: Check relay authorization and install the verified binary
         shell: bash
         env:
           IP: ${{ matrix.ip }}
@@ -101,9 +101,11 @@ jobs:
           unset SSH_KEY
           printf '%s ssh-ed25519 %s\n' "$IP" "$HOST_KEY" > "$dir/known_hosts"
           digest=$(sha256sum tiles-relay | cut -d' ' -f1)
-          ssh -i "$dir/key" -o BatchMode=yes -o IdentitiesOnly=yes -o ConnectTimeout=15 \
+          echo "$digest  requested"
+          running=$(ssh -i "$dir/key" -o BatchMode=yes -o IdentitiesOnly=yes -o ConnectTimeout=15 \
             -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$dir/known_hosts" \
-            "tiles-deploy@$IP" "deploy $digest" < tiles-relay
+            "tiles-deploy@$IP" "deploy-checked $digest" < tiles-relay)
+          [[ $running == "$digest" ]]
 
       - name: Verify relay health
         shell: bash
