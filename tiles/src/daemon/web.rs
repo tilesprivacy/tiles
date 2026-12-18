@@ -282,6 +282,11 @@ mod tests {
     async fn api_errors_stay_json() {
         let ui = UiFolder::new();
         for (method, path, status) in [
+            (
+                "GET",
+                "/v1/internal/token/list-all-delegations",
+                StatusCode::NOT_FOUND,
+            ),
             ("GET", "/v1/tilekit/nope", StatusCode::NOT_FOUND),
             ("POST", "/v1/tilekit/nope", StatusCode::NOT_FOUND),
             (
