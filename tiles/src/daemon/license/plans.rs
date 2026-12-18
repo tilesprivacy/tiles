@@ -21,10 +21,18 @@ struct Catalog {
     plans: Vec<Plan>,
     #[serde(skip_serializing_if = "Option::is_none")]
     footnote: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    footnotes: Option<Vec<Footnote>>,
     #[serde(flatten)]
     sections: Option<Sections>,
     #[serde(skip_deserializing)]
     offline: bool,
+}
+
+#[derive(Deserialize, Serialize)]
+struct Footnote {
+    marker: String,
+    text: String,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -131,6 +139,13 @@ fn parse(body: &[u8], offline: bool) -> Result<Catalog> {
             }
             let sections = catalog.sections.as_mut().context("missing plan sections")?;
             sections.check(offline)?;
+            if let Some(notes) = &catalog.footnotes {
+                let mut markers = HashSet::new();
+                for note in notes {
+                    ensure!(!note.marker.trim().is_empty() && !note.text.trim().is_empty());
+                    ensure!(markers.insert(note.marker.trim()));
+                }
+            }
         }
         Some(_) => anyhow::bail!("unsupported plans version"),
     }
@@ -341,6 +356,25 @@ mod tests {
         assert_eq!(cached["faq"]["items"][0]["answer"], "Use the portal.");
         assert_eq!(cached["legal"][1], "terms");
         assert!(!cached.to_string().contains("https://"));
+        Ok(())
+    }
+
+    #[test]
+    fn plan_footnotes_keep_their_markers_online_and_offline() -> Result<()> {
+        let mut data = page();
+        data["footnote"] = json!("Coming soon. ** In Canary.");
+        data["footnotes"] = json!([
+            {"marker":"**","text":"In Canary."},
+            {"marker":"*","text":"Coming soon."}
+        ]);
+        let live = serde_json::to_value(parse(&serde_json::to_vec(&data)?, false)?)?;
+        let cached = serde_json::to_value(parse(&serde_json::to_vec(&live)?, true)?)?;
+        for catalog in [&live, &cached] {
+            assert_eq!(catalog["footnotes"], data["footnotes"]);
+            assert_eq!(catalog["footnote"], data["footnote"]);
+        }
+        data["footnotes"][1]["marker"] = json!("**");
+        assert!(parse(&serde_json::to_vec(&data)?, false).is_err());
         Ok(())
     }
 
