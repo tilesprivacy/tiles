@@ -33,6 +33,8 @@ struct Catalog {
 struct Footnote {
     marker: String,
     text: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    link: Option<Link>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -139,11 +141,18 @@ fn parse(body: &[u8], offline: bool) -> Result<Catalog> {
             }
             let sections = catalog.sections.as_mut().context("missing plan sections")?;
             sections.check(offline)?;
-            if let Some(notes) = &catalog.footnotes {
+            if let Some(notes) = &mut catalog.footnotes {
                 let mut markers = HashSet::new();
                 for note in notes {
                     ensure!(!note.marker.trim().is_empty() && !note.text.trim().is_empty());
                     ensure!(markers.insert(note.marker.trim()));
+                    if let Some(link) = &note.link {
+                        ensure!(link.url == "https://tiles.run/download");
+                        ensure!(!link.label.trim().is_empty() && note.text.contains(&link.label));
+                    }
+                    if offline {
+                        note.link = None;
+                    }
                 }
             }
         }
@@ -374,6 +383,23 @@ mod tests {
             assert_eq!(catalog["footnote"], data["footnote"]);
         }
         data["footnotes"][1]["marker"] = json!("**");
+        assert!(parse(&serde_json::to_vec(&data)?, false).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn canary_footnote_links_only_to_downloads_and_only_online() -> Result<()> {
+        let mut data = page();
+        data["footnotes"] = json!([{
+            "marker":"**","text":"Plugins are available in Tiles Canary.",
+            "link":{"label":"Tiles Canary","url":"https://tiles.run/download"}
+        }]);
+        let live = serde_json::to_value(parse(&serde_json::to_vec(&data)?, false)?)?;
+        assert_eq!(live["footnotes"], data["footnotes"]);
+        let cached = serde_json::to_value(parse(&serde_json::to_vec(&live)?, true)?)?;
+        assert_eq!(cached["footnotes"][0]["text"], data["footnotes"][0]["text"]);
+        assert!(cached["footnotes"][0].get("link").is_none());
+        data["footnotes"][0]["link"]["url"] = json!("https://tiles.run.example/download");
         assert!(parse(&serde_json::to_vec(&data)?, false).is_err());
         Ok(())
     }
