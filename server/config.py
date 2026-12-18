@@ -74,12 +74,24 @@ def _reset_daemon_config_cache() -> None:
     _daemon_config_seen = DaemonConfig()
 
 
+def _read_config(timeout: float) -> dict:
+    response = httpx.get(f"http://127.0.0.1:{DAEMON_PORT}/config", timeout=timeout)
+    response.raise_for_status()
+    return response.json()
+
+
+def get_shared_model() -> str | None:
+    # a new chat needs the current selection, even if llama settings are cached
+    try:
+        return _read_config(timeout=1).get("shared_model")
+    except (httpx.HTTPError, ValueError):
+        return None
+
+
 def _fetch_daemon_config() -> DaemonConfig:
     global _daemon_config_seen
     try:
-        response = httpx.get(f"http://127.0.0.1:{DAEMON_PORT}/config", timeout=2)
-        response.raise_for_status()
-        config = response.json()
+        config = _read_config(timeout=2)
     except httpx.HTTPError:
         return _daemon_config_seen
 

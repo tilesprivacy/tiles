@@ -744,6 +744,8 @@ async fn get_config(State(state): State<Arc<AppState>>) -> Result<String, AppErr
         .and_then(|mut config| {
             // null for the one that comes with Tiles
             config["llama_server"] = json!(state.engines.server());
+            let selected = config["model"]["current"].as_str();
+            config["shared_model"] = json!(state.models.shared_model(selected, get_model_cache));
             serde_json::to_string(&config).map_err(Into::into)
         })
         .map_err(|e| AppError::InternalServerError(format!("Failed to read config.toml: {e}")))

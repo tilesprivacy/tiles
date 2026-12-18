@@ -210,6 +210,20 @@ impl Models {
             .filter(|spec| bundled::modelfile_for(&self.modelfiles, spec).is_some())
     }
 
+    pub(super) fn shared_model(
+        &self,
+        selected: Option<&str>,
+        cache: impl FnOnce(&str) -> anyhow::Result<PathBuf>,
+    ) -> Option<String> {
+        let spec = match selected {
+            Some(name) => Spec::parse(name).ok()?,
+            None => self.default.clone()?,
+        };
+        bundled::modelfile_for(&self.modelfiles, &spec)?;
+        resolve_gguf_path(&cache(&spec.repo).ok()?, Some(&spec.quant)).ok()?;
+        Some(spec.to_string())
+    }
+
     fn set_current_model(&self, spec: &Spec) -> anyhow::Result<()> {
         match &self.current_model {
             CurrentModel::Config => update_current_model(&spec.to_string()),

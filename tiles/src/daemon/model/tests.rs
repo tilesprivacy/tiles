@@ -489,6 +489,39 @@ fn the_modelfiles_folder_has_exactly_the_bundled_models() {
     }
 }
 
+#[tokio::test]
+async fn only_share_a_downloaded_pick_or_the_downloaded_default_when_unset() {
+    let server = MockServer::start().await;
+    let daemon = Daemon::new(&server);
+    let models = &daemon.state.models;
+    std::fs::create_dir(&models.modelfiles).unwrap();
+    for (name, repo) in [("gemma-4-12b-gguf", REPO), ("gemma-4-e2b-gguf", OTHER)] {
+        std::fs::write(
+            models.modelfiles.join(name),
+            format!("FROM {repo}:Q4_K_M\n"),
+        )
+        .unwrap();
+    }
+    let cache = |repo: &str| Ok(repo_dir(daemon.root.path(), repo));
+    let install = |repo| {
+        let dir = cache(repo).unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("model-Q4_K_M.gguf"), MODEL).unwrap();
+    };
+    assert_eq!(models.shared_model(None, cache), None);
+    install(REPO);
+    assert_eq!(
+        models.shared_model(None, cache),
+        Some(format!("{REPO}:Q4_K_M"))
+    );
+    assert_eq!(models.shared_model(Some(OTHER), cache), None);
+    install(OTHER);
+    assert_eq!(
+        models.shared_model(Some(OTHER), cache),
+        Some(format!("{OTHER}:Q4_K_M"))
+    );
+}
+
 #[test]
 fn default_modelfile_uses_platform_default() {
     let path = get_default_modelfile(DefaultProvider).expect("default modelfile should resolve");

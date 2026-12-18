@@ -73,6 +73,40 @@ def test_the_daemon_names_the_engines_llama_server():
         assert get_llama_server() == "/engines/vulkan-b1/llama-server"
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("selected", [None, "org/e2b-GGUF:Q4_K_M"])
+async def test_ping_reports_selection_even_before_loading(selected, monkeypatch):
+    from server import api
+
+    backend = Mock()
+    backend.model_state.return_value = ("none", None)
+    monkeypatch.setattr(api.runtime, "backend", backend)
+    config = {"shared_model": selected, "llama_server": "/private/bin"}
+    with patch("server.config.httpx.get", return_value=_daemon_answers(config)):
+        assert await api.ping() == {
+            "model": {"state": "none", "path": None, "selected": selected}
+        }
+
+
+@pytest.mark.asyncio
+async def test_ping_does_not_reuse_a_stale_selection(monkeypatch):
+    from server import api
+
+    backend = Mock()
+    backend.model_state.return_value = ("loaded", "/models/old.gguf")
+    monkeypatch.setattr(api.runtime, "backend", backend)
+    answers = [
+        _daemon_answers({"shared_model": "org/old:Q4_K_M"}),
+        _daemon_answers({"shared_model": "org/new:Q4_K_M"}),
+        httpx.ReadTimeout("busy"),
+    ]
+    with patch("server.config.httpx.get", side_effect=answers):
+        for expected in ["org/old:Q4_K_M", "org/new:Q4_K_M", None]:
+            assert (await api.ping())["model"] == {
+                "state": "loaded", "path": "/models/old.gguf", "selected": expected
+            }
+
+
 def test_without_the_daemon_nothing_is_set():
     with patch("server.config.httpx.get", side_effect=httpx.ConnectError("down")):
         assert get_llama_config() == {}
