@@ -5,6 +5,43 @@ The format is based on https://keepachangelog.com/en/1.1.0/
 
 ## [Unreleased]
 
+## [0.5.3] - 2026-12-18
+
+Chat on your laptop and let your desktop run the model. With Tiles UI 0.2.3, you can pick a device right from the chat window. You can also lend a friend an hour of compute without syncing your chat history.
+
+### Added
+
+- In Devices, choose between linking a trusted device and sharing compute only. Share for an hour, a day, or a custom duration. You can revoke access early. [#343](https://github.com/tilesprivacy/tiles/pull/343) [tiles-ui#17](https://github.com/tilesprivacy/tiles-ui/pull/17)
+- Preview what a pairing token grants before you connect. [#354](https://github.com/tilesprivacy/tiles/pull/354)
+- Press `⌘K` on Mac or `Ctrl+K` on Linux to search chat titles, messages, models and commands. You can also filter chats by date and sort them by name or time. [tiles-ui#12](https://github.com/tilesprivacy/tiles-ui/pull/12) [tiles-ui#17](https://github.com/tilesprivacy/tiles-ui/pull/17)
+- Compare plans and activate your license key in Settings. [tiles-ui#13](https://github.com/tilesprivacy/tiles-ui/pull/13) [tiles-ui#19](https://github.com/tilesprivacy/tiles-ui/pull/19)
+- Tilekit apps can set the thinking level, list skills, start a chat with a Modelfile and check the running Tiles version. [#322](https://github.com/tilesprivacy/tiles/pull/322) [#352](https://github.com/tilesprivacy/tiles/pull/352)
+
+### Changed
+
+- The redesigned sidebar adapts to narrow windows. [tiles-ui#15](https://github.com/tilesprivacy/tiles-ui/pull/15)
+- Switch compute sharing on or off from the Mac menu bar or Linux tray. [tiles-ui#18](https://github.com/tilesprivacy/tiles-ui/pull/18)
+- The Tiles daemon now saves messages and loads chat history for `/resume`. [#325](https://github.com/tilesprivacy/tiles/pull/325) [#326](https://github.com/tilesprivacy/tiles/pull/326)
+- Updated llama.cpp to v1.1.0. [#329](https://github.com/tilesprivacy/tiles/pull/329)
+
+### Fixed
+
+- Remote chats now use the host’s selected model. [#355](https://github.com/tilesprivacy/tiles/pull/355)
+- If your Atmosphere sign-in has expired, `/share` asks you to sign in again. [#321](https://github.com/tilesprivacy/tiles/pull/321)
+- Clicking the Linux tray icon opens Tiles. On Mac, the title bar spacing adjusts when you enter full screen. [tiles-ui#16](https://github.com/tilesprivacy/tiles-ui/pull/16) [tiles-ui#19](https://github.com/tilesprivacy/tiles-ui/pull/19)
+
+### Removed
+
+- The `tiles plugin` command is no longer available. [#331](https://github.com/tilesprivacy/tiles/pull/331)
+
+### Security
+
+- The Linux installer checks the download against its published SHA-256 checksum and stops if it can't verify the file. [#329](https://github.com/tilesprivacy/tiles/pull/329)
+
+### Known issue
+
+- If Tiles recognizes your account but the local database has no active user, replies can still appear while the chat goes unsaved. If you see “Couldn't save this chat”, copy anything you want to keep before leaving the chat.
+
 ## [0.5.2] - 2026-11-22
 
 ### Added
