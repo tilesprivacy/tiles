@@ -19,10 +19,22 @@ struct Catalog {
     title: String,
     description: String,
     plans: Vec<Plan>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    footnote: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    footnotes: Option<Vec<Footnote>>,
     #[serde(flatten)]
     sections: Option<Sections>,
     #[serde(skip_deserializing)]
     offline: bool,
+}
+
+#[derive(Deserialize, Serialize)]
+struct Footnote {
+    marker: String,
+    text: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    link: Option<Link>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -60,7 +72,7 @@ struct Faq {
 struct Question {
     question: String,
     answer: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(alias = "inlineLink", skip_serializing_if = "Option::is_none")]
     link: Option<Link>,
 }
 
@@ -129,6 +141,20 @@ fn parse(body: &[u8], offline: bool) -> Result<Catalog> {
             }
             let sections = catalog.sections.as_mut().context("missing plan sections")?;
             sections.check(offline)?;
+            if let Some(notes) = &mut catalog.footnotes {
+                let mut markers = HashSet::new();
+                for note in notes {
+                    ensure!(!note.marker.trim().is_empty() && !note.text.trim().is_empty());
+                    ensure!(markers.insert(note.marker.trim()));
+                    if let Some(link) = &note.link {
+                        ensure!(link.url == "https://tiles.run/download");
+                        ensure!(!link.label.trim().is_empty() && note.text.contains(&link.label));
+                    }
+                    if offline {
+                        note.link = None;
+                    }
+                }
+            }
         }
         Some(_) => anyhow::bail!("unsupported plans version"),
     }
@@ -166,16 +192,18 @@ impl Sections {
             ensure!(!item.question.trim().is_empty() && !item.answer.trim().is_empty());
             if let Some(link) = &item.link {
                 ensure!(!link.label.trim().is_empty());
-                ensure!(matches!(
-                    link.url.as_str(),
-                    "mailto:support@tiles.run"
-                        | "https://tiles.run/support"
-                        | "https://polar.sh/tilesprivacy/portal/"
-                        | "https://polar.sh"
-                        | "https://tiles.run/sponsor"
-                        | "https://www.tiles.run/about#sponsor"
-                        | "https://github.com/sponsors/tilesprivacy"
-                ));
+                ensure!(
+                    tiles_mailto(&link.url)
+                        || matches!(
+                            link.url.as_str(),
+                            "https://tiles.run/support"
+                                | "https://polar.sh/tilesprivacy/portal/"
+                                | "https://polar.sh"
+                                | "https://tiles.run/sponsor"
+                                | "https://www.tiles.run/about#sponsor"
+                                | "https://github.com/sponsors/tilesprivacy"
+                        )
+                );
             }
             if offline {
                 item.link = None;
@@ -198,6 +226,29 @@ impl Sections {
         ensure!(required.is_empty());
         Ok(())
     }
+}
+
+// one mailbox, without extra recipients or mail headers
+fn tiles_mailto(url: &str) -> bool {
+    let Some((local, domain)) = url.strip_prefix("mailto:").and_then(|s| s.split_once('@')) else {
+        return false;
+    };
+    let domain = domain.to_ascii_lowercase();
+    (domain == "tiles.run" || domain.ends_with(".tiles.run"))
+        && local.split('.').all(|part| {
+            !part.is_empty()
+                && part
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || b"_+-".contains(&c))
+        })
+        && domain.split('.').all(|label| {
+            !label.is_empty()
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || c == b'-')
+        })
 }
 
 fn allowed(id: &str, link: &str) -> bool {
@@ -302,6 +353,7 @@ mod tests {
     #[test]
     fn cached_page_retains_copy_without_external_actions() -> Result<()> {
         let mut data = page();
+        data["footnote"] = json!("* Coming soon");
         data["plans"][2]["availabilityLabel"] = json!("Coming soon");
         let live = serde_json::to_value(parse(&serde_json::to_vec(&data)?, false)?)?;
         assert_eq!(live["faq"], data["faq"]);
@@ -309,9 +361,89 @@ mod tests {
         assert_eq!(live["plans"][2]["availabilityLabel"], "Coming soon");
         let cached = serde_json::to_value(parse(&serde_json::to_vec(&live)?, true)?)?;
         assert_eq!(cached["license"], data["license"]);
+        assert_eq!(cached["footnote"], data["footnote"]);
         assert_eq!(cached["faq"]["items"][0]["answer"], "Use the portal.");
         assert_eq!(cached["legal"][1], "terms");
         assert!(!cached.to_string().contains("https://"));
+        Ok(())
+    }
+
+    #[test]
+    fn plan_footnotes_keep_their_markers_online_and_offline() -> Result<()> {
+        let mut data = page();
+        data["footnote"] = json!("Coming soon. ** In Canary.");
+        data["footnotes"] = json!([
+            {"marker":"**","text":"In Canary."},
+            {"marker":"*","text":"Coming soon."}
+        ]);
+        let live = serde_json::to_value(parse(&serde_json::to_vec(&data)?, false)?)?;
+        let cached = serde_json::to_value(parse(&serde_json::to_vec(&live)?, true)?)?;
+        for catalog in [&live, &cached] {
+            assert_eq!(catalog["footnotes"], data["footnotes"]);
+            assert_eq!(catalog["footnote"], data["footnote"]);
+        }
+        data["footnotes"][1]["marker"] = json!("**");
+        assert!(parse(&serde_json::to_vec(&data)?, false).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn canary_footnote_links_only_to_downloads_and_only_online() -> Result<()> {
+        let mut data = page();
+        data["footnotes"] = json!([{
+            "marker":"**","text":"Plugins are available in Tiles Canary.",
+            "link":{"label":"Tiles Canary","url":"https://tiles.run/download"}
+        }]);
+        let live = serde_json::to_value(parse(&serde_json::to_vec(&data)?, false)?)?;
+        assert_eq!(live["footnotes"], data["footnotes"]);
+        let cached = serde_json::to_value(parse(&serde_json::to_vec(&live)?, true)?)?;
+        assert_eq!(cached["footnotes"][0]["text"], data["footnotes"][0]["text"]);
+        assert!(cached["footnotes"][0].get("link").is_none());
+        data["footnotes"][0]["link"]["url"] = json!("https://tiles.run.example/download");
+        assert!(parse(&serde_json::to_vec(&data)?, false).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn faq_mail_links_are_limited_to_one_tiles_address() {
+        for address in [
+            "hello@tiles.run",
+            "support@tiles.run",
+            "dev.team+oss@eu.mail.TILES.run",
+        ] {
+            assert!(tiles_mailto(&format!("mailto:{address}")));
+        }
+        for address in [
+            "@tiles.run",
+            "hi@nottiles.run",
+            "hi@tiles.run.example",
+            "hi@.tiles.run",
+            "hi@a,tiles.run",
+            "hi@elsewhere.com,b@tiles.run",
+            "hi@tiles.run?bcc=b@tiles.run",
+            "hi%0A@tiles.run",
+            "hi@a..tiles.run",
+        ] {
+            assert!(!tiles_mailto(&format!("mailto:{address}")), "{address}");
+        }
+    }
+
+    #[test]
+    fn contributor_address_remains_readable_offline() -> Result<()> {
+        let mut data = page();
+        data["faq"]["items"][0] = json!({
+            "question":"Contributors?", "answer":"Email hello@tiles.run to apply.",
+            "inlineLink":{"label":"hello@tiles.run","url":"mailto:hello@tiles.run"}
+        });
+        let live = serde_json::to_value(parse(&serde_json::to_vec(&data)?, false)?)?;
+        assert_eq!(
+            live["faq"]["items"][0]["link"]["url"],
+            "mailto:hello@tiles.run"
+        );
+        let saved = serde_json::to_value(parse(&serde_json::to_vec(&live)?, true)?)?;
+        let item = &saved["faq"]["items"][0];
+        assert_eq!(item["answer"], "Email hello@tiles.run to apply.");
+        assert!(item.get("link").is_none());
         Ok(())
     }
 
