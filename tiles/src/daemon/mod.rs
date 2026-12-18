@@ -299,6 +299,11 @@ fn router(state: Arc<AppState>) -> Router {
         .route("/config", get(get_config))
         .route("/shutdown", post(shutdown))
         .route("/model-cache-path", get(get_model_cache_path))
+        // raw delegations belong on the daemon port only
+        .route(
+            "/v1/internal/token/list-all-delegations",
+            get(authz::fetch_all_delegated_tokens),
+        )
         .merge(tilekit_router())
         .route_layer(middleware::from_fn(require_json))
         .fallback(no_route)

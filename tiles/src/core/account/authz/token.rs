@@ -59,15 +59,32 @@ pub struct Token {
     pub aud_did: String,
     pub nickname: Option<String>,
 }
+fn decode_delegation(token: &str) -> Result<Delegation<Ed25519Signature>> {
+    let bytes = data_encoding::BASE64
+        .decode(token.as_bytes())
+        .context("Delegation token is in invalid base64")?;
+    serde_ipld_dagcbor::from_slice(&bytes).context("Invalid Delegation")
+}
+
+/// Inspect a direct grant without storing it. Expired grants remain visible in device history.
+pub(crate) async fn inspect_grant(token: &str) -> Result<Delegation<Ed25519Signature>> {
+    let grant = decode_delegation(token)?;
+    grant.verify_signature(&DidKeyResolver).await?;
+    if grant.subject() != &Subject::Specific(grant.issuer().clone())
+        || grant.issuer() == grant.audience()
+        || !grant.policy().is_empty()
+        || grant.not_before().is_some_and(|t| t > Timestamp::now())
+        || grant.expiration().is_none()
+    {
+        bail!("Invalid device grant");
+    }
+    Ok(grant)
+}
+
 impl Token {
     /// Returns a `Token`
     pub fn parse_ucan_delegation(token: &str) -> Result<Self> {
-        let delegation_token_bytes = data_encoding::BASE64
-            .decode(token.as_bytes())
-            .context("Delegation token is in invalid base64")?;
-        let delegation: Delegation<Ed25519Signature> =
-            serde_ipld_dagcbor::from_slice(&delegation_token_bytes)
-                .context("Invalid Delegation")?;
+        let delegation = decode_delegation(token)?;
 
         // if delegation command list is empty, that means powerline
         let token_type = if delegation.command().0.is_empty() {
@@ -181,11 +198,7 @@ pub async fn add_token(
     db_conn: tokio_rusqlite::Connection,
     nickname: Option<&str>,
 ) -> Result<Token> {
-    let delegation_token_bytes = data_encoding::BASE64
-        .decode(delegation_token.as_bytes())
-        .context("Delegation token is in invalid base64")?;
-    let delegation: Delegation<Ed25519Signature> =
-        serde_ipld_dagcbor::from_slice(&delegation_token_bytes).context("Invalid Delegation")?;
+    let delegation = decode_delegation(delegation_token)?;
 
     if delegation
         .expiration()
