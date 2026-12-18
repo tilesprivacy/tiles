@@ -1,6 +1,6 @@
-use std::{path::Path, time::Duration};
+use std::{collections::HashSet, path::Path, time::Duration};
 
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use axum::{
     body::{Body, to_bytes},
     response::IntoResponse,
@@ -12,12 +12,69 @@ use super::{ApiResponse, AppError};
 use crate::utils::config::{ConfigProvider, DefaultProvider};
 
 #[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
 struct Catalog {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    schema_version: Option<u8>,
     title: String,
     description: String,
     plans: Vec<Plan>,
+    #[serde(flatten)]
+    sections: Option<Sections>,
     #[serde(skip_deserializing)]
     offline: bool,
+}
+
+#[derive(Deserialize, Serialize)]
+struct Sections {
+    license: LicensePrompt,
+    sponsor: Sponsor,
+    faq: Faq,
+    legal: Vec<Part>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct LicensePrompt {
+    prompt: String,
+    cta_label: String,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Sponsor {
+    title: String,
+    description: String,
+    cta_label: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    url: Option<String>,
+}
+
+#[derive(Deserialize, Serialize)]
+struct Faq {
+    title: String,
+    items: Vec<Question>,
+}
+
+#[derive(Deserialize, Serialize)]
+struct Question {
+    question: String,
+    answer: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    link: Option<Link>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(untagged)]
+enum Part {
+    Text(String),
+    Link(Link),
+}
+
+#[derive(Deserialize, Serialize)]
+struct Link {
+    label: String,
+    url: String,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -29,6 +86,8 @@ struct Plan {
     features_intro: Option<String>,
     features: Vec<String>,
     cta_label: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    availability_label: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     price: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -61,6 +120,18 @@ async fn fetch(url: &str) -> Result<Catalog> {
 fn parse(body: &[u8], offline: bool) -> Result<Catalog> {
     let mut catalog: Catalog = serde_json::from_slice(body)?;
     ensure!(!catalog.title.trim().is_empty() && !catalog.plans.is_empty());
+    match catalog.schema_version {
+        None => catalog.sections = None,
+        Some(1) => {
+            ensure!(catalog.plans.len() == 3);
+            for id in ["free", "plus", "pro"] {
+                ensure!(catalog.plans.iter().any(|plan| plan.id == id));
+            }
+            let sections = catalog.sections.as_mut().context("missing plan sections")?;
+            sections.check(offline)?;
+        }
+        Some(_) => anyhow::bail!("unsupported plans version"),
+    }
     catalog.offline = offline;
     for plan in &mut catalog.plans {
         ensure!(!plan.id.is_empty() && !plan.name.trim().is_empty());
@@ -74,6 +145,59 @@ fn parse(body: &[u8], offline: bool) -> Result<Catalog> {
             .filter(|link| !offline && allowed(&plan.id, link));
     }
     Ok(catalog)
+}
+
+impl Sections {
+    fn check(&mut self, offline: bool) -> Result<()> {
+        ensure!(!self.faq.title.trim().is_empty() && !self.faq.items.is_empty());
+        ensure!(
+            !self.license.prompt.trim().is_empty() && !self.license.cta_label.trim().is_empty()
+        );
+        ensure!(!self.sponsor.title.trim().is_empty() && !self.sponsor.cta_label.trim().is_empty());
+        let sponsor = self.sponsor.url.as_deref();
+        ensure!(matches!(
+            sponsor,
+            Some("https://github.com/sponsors/tilesprivacy" | "https://tiles.run/sponsor")
+        ));
+        if offline {
+            self.sponsor.url = None;
+        }
+        for item in &mut self.faq.items {
+            ensure!(!item.question.trim().is_empty() && !item.answer.trim().is_empty());
+            if let Some(link) = &item.link {
+                ensure!(!link.label.trim().is_empty());
+                ensure!(matches!(
+                    link.url.as_str(),
+                    "mailto:support@tiles.run"
+                        | "https://tiles.run/support"
+                        | "https://polar.sh/tilesprivacy/portal/"
+                        | "https://polar.sh"
+                        | "https://tiles.run/sponsor"
+                        | "https://www.tiles.run/about#sponsor"
+                        | "https://github.com/sponsors/tilesprivacy"
+                ));
+            }
+            if offline {
+                item.link = None;
+            }
+        }
+        let mut required = HashSet::from([
+            "https://tiles.run/terms",
+            "https://tiles.run/privacy",
+            "https://tiles.run/refund-policy",
+        ]);
+        for part in &mut self.legal {
+            if let Part::Link(link) = part {
+                ensure!(!link.label.trim().is_empty());
+                ensure!(required.remove(link.url.as_str()));
+                if offline {
+                    *part = Part::Text(std::mem::take(&mut link.label));
+                }
+            }
+        }
+        ensure!(required.is_empty());
+        Ok(())
+    }
 }
 
 fn allowed(id: &str, link: &str) -> bool {
@@ -154,6 +278,62 @@ mod tests {
             assert!(cached.plans.iter().all(|p| p.url.is_none()));
         }
         Ok(())
+    }
+
+    fn page() -> serde_json::Value {
+        let plans = ["free", "plus", "pro"].map(|id| {
+            json!({
+                "id":id,"name":id,"features":["Feature"],"ctaLabel":"Choose"
+            })
+        });
+        json!({
+            "schemaVersion":1,"title":"Plans","description":"Pricing","plans":plans,
+            "license":{"prompt":"Have a key?","ctaLabel":"Enter key"},
+            "sponsor":{"title":"Sponsor","description":"Support Tiles","ctaLabel":"Sponsor us",
+                "url":"https://github.com/sponsors/tilesprivacy"},
+            "faq":{"title":"FAQ","items":[{"question":"Billing?","answer":"Use the portal.",
+                "link":{"label":"Portal","url":"https://polar.sh/tilesprivacy/portal/"}}]},
+            "legal":["Read ",{"label":"terms","url":"https://tiles.run/terms"},
+                {"label":"privacy","url":"https://tiles.run/privacy"},
+                {"label":"refunds","url":"https://tiles.run/refund-policy"}]
+        })
+    }
+
+    #[test]
+    fn cached_page_retains_copy_without_external_actions() -> Result<()> {
+        let mut data = page();
+        data["plans"][2]["availabilityLabel"] = json!("Coming soon");
+        let live = serde_json::to_value(parse(&serde_json::to_vec(&data)?, false)?)?;
+        assert_eq!(live["faq"], data["faq"]);
+        assert_eq!(live["legal"], data["legal"]);
+        assert_eq!(live["plans"][2]["availabilityLabel"], "Coming soon");
+        let cached = serde_json::to_value(parse(&serde_json::to_vec(&live)?, true)?)?;
+        assert_eq!(cached["license"], data["license"]);
+        assert_eq!(cached["faq"]["items"][0]["answer"], "Use the portal.");
+        assert_eq!(cached["legal"][1], "terms");
+        assert!(!cached.to_string().contains("https://"));
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_sections_cannot_replace_the_cache() {
+        for (path, bad) in [
+            ("/schemaVersion", json!(2)),
+            ("/faq/items", json!([])),
+            ("/faq/items/0/link/url", json!("javascript:alert(1)")),
+            ("/sponsor/url", json!("https://github.com/sponsors/other")),
+            (
+                "/legal/0",
+                json!({"label":"terms","url":"https://tiles.run/terms"}),
+            ),
+            ("/legal/1/url", json!("https://tiles.run.example.com/terms")),
+            ("/plans/0/id", json!("plus")),
+            ("/license", json!(null)),
+        ] {
+            let mut data = page();
+            *data.pointer_mut(path).unwrap() = bad;
+            assert!(parse(data.to_string().as_bytes(), false).is_err(), "{path}");
+        }
     }
 
     #[test]
