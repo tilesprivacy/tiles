@@ -216,12 +216,23 @@ impl Models {
         cache: impl FnOnce(&str) -> anyhow::Result<PathBuf>,
     ) -> Option<String> {
         let spec = match selected {
+            None | Some("") => self.default.clone()?,
             Some(name) => Spec::parse(name).ok()?,
-            None => self.default.clone()?,
         };
         bundled::modelfile_for(&self.modelfiles, &spec)?;
-        resolve_gguf_path(&cache(&spec.repo).ok()?, Some(&spec.quant)).ok()?;
-        Some(spec.to_string())
+        // remote inference opens the directory and requires exactly one text gguf
+        let suffix = format!("{}.gguf", spec.quant.to_lowercase());
+        let mut found = false;
+        for entry in cache(&spec.repo).ok()?.read_dir().ok()? {
+            let path = entry.ok()?.path();
+            if let Some(name) = download::text_gguf_name(&path) {
+                if found || !name.ends_with(&suffix) || !path.is_file() {
+                    return None;
+                }
+                found = true;
+            }
+        }
+        found.then(|| spec.to_string())
     }
 
     fn set_current_model(&self, spec: &Spec) -> anyhow::Result<()> {

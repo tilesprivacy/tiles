@@ -509,17 +509,54 @@ async fn only_share_a_downloaded_pick_or_the_downloaded_default_when_unset() {
         std::fs::write(dir.join("model-Q4_K_M.gguf"), MODEL).unwrap();
     };
     assert_eq!(models.shared_model(None, cache), None);
+    assert_eq!(models.shared_model(Some(""), cache), None);
     install(REPO);
     assert_eq!(
         models.shared_model(None, cache),
         Some(format!("{REPO}:Q4_K_M"))
     );
+    assert_eq!(
+        models.shared_model(Some(""), cache),
+        models.shared_model(None, cache)
+    );
+    assert_eq!(models.shared_model(Some("invalid"), cache), None);
     assert_eq!(models.shared_model(Some(OTHER), cache), None);
     install(OTHER);
     assert_eq!(
         models.shared_model(Some(OTHER), cache),
         Some(format!("{OTHER}:Q4_K_M"))
     );
+}
+
+#[tokio::test]
+async fn sharing_requires_one_text_gguf_matching_the_selection() {
+    let server = MockServer::start().await;
+    let daemon = Daemon::new(&server);
+    let models = &daemon.state.models;
+    std::fs::create_dir(&models.modelfiles).unwrap();
+    std::fs::write(
+        models.modelfiles.join("gemma-4-12b-gguf"),
+        format!("FROM {REPO}:Q4_K_M\n"),
+    )
+    .unwrap();
+    let cache = |repo: &str| Ok(repo_dir(daemon.root.path(), repo));
+    let dir = cache(REPO).unwrap();
+    std::fs::create_dir_all(&dir).unwrap();
+    let selected = format!("{REPO}:Q4_K_M");
+    for name in ["mmproj-Q4_K_M.gguf", "MTP-Q8_0.gguf", "model-Q8_0.gguf"] {
+        std::fs::write(dir.join(name), MODEL).unwrap();
+    }
+    assert_eq!(models.shared_model(Some(&selected), cache), None);
+    let picked = dir.join("model-Q4_K_M.gguf");
+    std::fs::write(&picked, MODEL).unwrap();
+    assert_eq!(
+        super::resolve_gguf_path(&dir, Some("Q4_K_M")).unwrap(),
+        picked
+    );
+    assert_eq!(models.shared_model(Some(&selected), cache), None);
+    assert_eq!(models.shared_model(None, cache), None);
+    std::fs::remove_file(dir.join("model-Q8_0.gguf")).unwrap();
+    assert_eq!(models.shared_model(Some(&selected), cache), Some(selected));
 }
 
 #[test]

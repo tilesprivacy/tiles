@@ -370,6 +370,14 @@ pub(super) fn with_draft_head(gguf: &Path) -> u64 {
     len(gguf) + heads
 }
 
+pub(super) fn text_gguf_name(path: &Path) -> Option<String> {
+    if path.extension()? != "gguf" {
+        return None;
+    }
+    let name = path.file_name()?.to_string_lossy().to_lowercase();
+    (!name.contains("mmproj") && !name.contains("mtp")).then_some(name)
+}
+
 pub(crate) fn resolve_gguf_path(
     model_cache_path: &Path,
     quant: Option<&str>,
@@ -381,14 +389,7 @@ pub(crate) fn resolve_gguf_path(
     let matches: Vec<PathBuf> = std::fs::read_dir(model_cache_path)?
         .filter_map(|e| e.ok())
         .map(|e| e.path())
-        .filter(|p| {
-            p.is_file()
-                && p.extension().is_some_and(|ext| ext == "gguf")
-                && p.file_name().is_some_and(|n| {
-                    let name = n.to_string_lossy().to_lowercase();
-                    name.ends_with(&suffix) && !name.contains("mmproj") && !name.contains("mtp")
-                })
-        })
+        .filter(|p| p.is_file() && text_gguf_name(p).is_some_and(|name| name.ends_with(&suffix)))
         .collect();
     match matches.len() {
         0 => Err(anyhow!(
