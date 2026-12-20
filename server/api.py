@@ -6,6 +6,7 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import StreamingResponse, JSONResponse
 
 from . import runtime
+from .config import get_shared_model
 from .schemas import (
     ChatMessage,
     ResponsesRequest,
@@ -26,8 +27,11 @@ app = FastAPI()
 @app.get("/ping")
 async def ping():
     # checking llama-server blocks, so run it off the event loop
-    state, path = await asyncio.to_thread(runtime.backend.model_state)
-    return {"model": {"state": state, "path": path}}
+    (state, path), selected = await asyncio.gather(
+        asyncio.to_thread(runtime.backend.model_state),
+        asyncio.to_thread(get_shared_model),
+    )
+    return {"model": {"state": state, "path": path, "selected": selected}}
 
 
 @app.post("/start")

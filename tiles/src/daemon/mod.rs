@@ -9,7 +9,10 @@ use std::{
 };
 
 use crate::{
-    core::agent::pi::PiAgent,
+    core::{
+        agent::pi::PiAgent,
+        storage::db::{DbconnAsync, get_db_conn},
+    },
     daemon::{
         account::account_router,
         agent::agent_router,
@@ -63,6 +66,7 @@ pub mod authz;
 pub mod config;
 pub mod engine;
 mod job;
+mod license;
 pub mod model;
 pub mod net;
 pub mod server;
@@ -95,7 +99,9 @@ pub struct AppState {
     pub web_ui: web::WebUiState,
     pub models: model::Models,
     pub engines: Arc<engine::Engines>,
+    license: watch::Sender<Option<Arc<crate::core::license::License>>>,
     pub network_state: AsyncRwLock<Option<NetworkState>>,
+    pub async_db_conn: AsyncRwLock<DbconnAsync>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -106,6 +112,8 @@ pub struct SimpleResponse {
 impl AppState {
     /// the routes under test never shut anything down, so the handles are inert
     pub fn for_tests() -> Self {
+        use crate::core::account::local::tests::setup_db_conn_v2_async;
+
         Self {
             shutdown_sender: watch::channel(false).0,
             vsn: env!("CARGO_PKG_VERSION").to_owned(),
@@ -133,7 +141,9 @@ impl AppState {
                 )
                 .expect("test engines"),
             ),
+            license: watch::Sender::new(None),
             network_state: None.into(),
+            async_db_conn: AsyncRwLock::new(setup_db_conn_v2_async()),
         }
     }
 }
@@ -152,6 +162,7 @@ pub enum AppError {
     UnsupportedMediaType(String),
     ServiceUnavailable(String),
     InsufficientStorage(String),
+    License(StatusCode, String),
 }
 impl AppError {
     fn parts(self) -> (StatusCode, String) {
@@ -168,6 +179,7 @@ impl AppError {
             Self::UnsupportedMediaType(e) => (StatusCode::UNSUPPORTED_MEDIA_TYPE, e),
             Self::ServiceUnavailable(e) => (StatusCode::SERVICE_UNAVAILABLE, e),
             Self::InsufficientStorage(e) => (StatusCode::INSUFFICIENT_STORAGE, e),
+            Self::License(status, code) => (status, code),
         }
     }
 
@@ -287,6 +299,11 @@ fn router(state: Arc<AppState>) -> Router {
         .route("/config", get(get_config))
         .route("/shutdown", post(shutdown))
         .route("/model-cache-path", get(get_model_cache_path))
+        // raw delegations belong on the daemon port only
+        .route(
+            "/v1/internal/token/list-all-delegations",
+            get(authz::fetch_all_delegated_tokens),
+        )
         .merge(tilekit_router())
         .route_layer(middleware::from_fn(require_json))
         .fallback(no_route)
@@ -304,6 +321,7 @@ fn tilekit_router() -> Router<Arc<AppState>> {
         .merge(agent_router())
         .merge(server_router())
         .merge(account_router())
+        .merge(license::router())
         .merge(session_router())
         .merge(atproto_router())
         .merge(model_router())
@@ -312,6 +330,7 @@ fn tilekit_router() -> Router<Arc<AppState>> {
         .merge(authz_router())
         .merge(network_router())
         .route("/v1/tilekit/ui", get(web::ui_state))
+        .route("/v1/tilekit/version", get(version))
 }
 
 const LOCAL_HOSTS: [&str; 3] = ["127.0.0.1", "localhost", "[::1]"];
@@ -379,6 +398,10 @@ pub async fn daemon_api() -> Result<DaemonApi> {
 }
 async fn root(State(state): State<Arc<AppState>>) -> String {
     state.vsn.clone()
+}
+
+async fn version(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    ApiResponse::success(json!({ "version": state.vsn }))
 }
 
 async fn no_route(uri: Uri) -> AppError {
@@ -487,7 +510,10 @@ pub async fn start_server(port: Option<u32>) -> Result<()> {
     let (web_ui_state, web_ui_listener) = web::bind().await;
     let models = model::Models::for_daemon()?;
     let engines = Arc::new(engine::Engines::for_daemon()?);
-
+    let async_db_conn = DbconnAsync {
+        chat: get_db_conn(&crate::core::storage::db::DBTYPE::CHAT)?.into(),
+        common: get_db_conn(&crate::core::storage::db::DBTYPE::COMMON)?.into(),
+    };
     let state = AppState {
         shutdown_sender: shutdown_tx,
         vsn: env!("CARGO_PKG_VERSION").to_owned(),
@@ -500,7 +526,9 @@ pub async fn start_server(port: Option<u32>) -> Result<()> {
         web_ui: web_ui_state,
         models,
         engines,
+        license: watch::Sender::new(None),
         network_state: None.into(),
+        async_db_conn: AsyncRwLock::new(async_db_conn),
     };
 
     let shared_state = Arc::new(state);
@@ -512,6 +540,7 @@ pub async fn start_server(port: Option<u32>) -> Result<()> {
 
     info!("Daemon server started at {}", dyn_port);
 
+    tokio::spawn(license::run(shared_state.clone()));
     tokio::spawn(net::start_network_on_boot(shared_state.clone()));
 
     tokio::spawn(engine::on_daemon_start(shared_state.engines.clone()));
@@ -715,6 +744,8 @@ async fn get_config(State(state): State<Arc<AppState>>) -> Result<String, AppErr
         .and_then(|mut config| {
             // null for the one that comes with Tiles
             config["llama_server"] = json!(state.engines.server());
+            let selected = config["model"]["current"].as_str();
+            config["shared_model"] = json!(state.models.shared_model(selected, get_model_cache));
             serde_json::to_string(&config).map_err(Into::into)
         })
         .map_err(|e| AppError::InternalServerError(format!("Failed to read config.toml: {e}")))
@@ -876,6 +907,9 @@ mod tests {
         for path in [
             "/shutdown",
             "/v1/tilekit/model/load",
+            "/v1/tilekit/license/activate",
+            "/v1/tilekit/license/refresh",
+            "/v1/tilekit/license/deactivate",
             "/v1/tilekit/net/inference/share",
             "/v1/tilekit/net/inference/unshare",
             "/v1/tilekit/net/inference/connect",

@@ -210,6 +210,31 @@ impl Models {
             .filter(|spec| bundled::modelfile_for(&self.modelfiles, spec).is_some())
     }
 
+    pub(super) fn shared_model(
+        &self,
+        selected: Option<&str>,
+        cache: impl FnOnce(&str) -> anyhow::Result<PathBuf>,
+    ) -> Option<String> {
+        let spec = match selected {
+            None | Some("") => self.default.clone()?,
+            Some(name) => Spec::parse(name).ok()?,
+        };
+        bundled::modelfile_for(&self.modelfiles, &spec)?;
+        // remote inference opens the directory and requires exactly one text gguf
+        let suffix = format!("{}.gguf", spec.quant.to_lowercase());
+        let mut found = false;
+        for entry in cache(&spec.repo).ok()?.read_dir().ok()? {
+            let path = entry.ok()?.path();
+            if let Some(name) = download::text_gguf_name(&path) {
+                if found || !name.ends_with(&suffix) || !path.is_file() {
+                    return None;
+                }
+                found = true;
+            }
+        }
+        found.then(|| spec.to_string())
+    }
+
     fn set_current_model(&self, spec: &Spec) -> anyhow::Result<()> {
         match &self.current_model {
             CurrentModel::Config => update_current_model(&spec.to_string()),

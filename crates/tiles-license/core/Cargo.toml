@@ -1,0 +1,24 @@
+[package]
+name = "tiles-license-core"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+base64 = { version = "0.23.1", default-features = false, features = ["alloc"] }
+bs58 = { version = "0.5.1", default-features = false }
+ed25519-compact = { version = "2.6.1", default-features = false }
+http = "1.5.0"
+jiff ={ version = "1.0.3", default-features = false, features = ["alloc", "serde"] }
+pasetors = { version = "0.8.1", default-features = false, features = ["v4", "paserk"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = { version = "1.0.154", features = ["raw_value"] }
+sfv = "0.16.1"
+sha2 = { version = "0.11.2", default-features = false }
+standardwebhooks = "1.3.0"
+subtle = { version = "2.6.1", default-features = false }
+thiserror = "2.0.21"
+uuid = { version = "1.29.3", default-features = false, features = ["serde"] }
+
+[dev-dependencies]
+url = "2.5.9"
+uuid = { version = "1.29.3", features = ["v7"] }

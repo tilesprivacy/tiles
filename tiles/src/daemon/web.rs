@@ -282,6 +282,11 @@ mod tests {
     async fn api_errors_stay_json() {
         let ui = UiFolder::new();
         for (method, path, status) in [
+            (
+                "GET",
+                "/v1/internal/token/list-all-delegations",
+                StatusCode::NOT_FOUND,
+            ),
             ("GET", "/v1/tilekit/nope", StatusCode::NOT_FOUND),
             ("POST", "/v1/tilekit/nope", StatusCode::NOT_FOUND),
             (
@@ -313,6 +318,15 @@ mod tests {
         .await;
         assert_eq!(res.status(), StatusCode::INTERNAL_SERVER_ERROR);
         assert!(text(res).await.contains("agent"));
+    }
+
+    #[tokio::test]
+    async fn the_ui_can_read_the_daemon_version() {
+        let ui = UiFolder::new();
+        let res = call(&ui, "GET", "/v1/tilekit/version", None).await;
+        assert_eq!(res.status(), StatusCode::OK);
+        let body: Value = serde_json::from_str(&text(res).await).unwrap();
+        assert_eq!(body["data"]["version"], env!("CARGO_PKG_VERSION"));
     }
 
     #[tokio::test]

@@ -1,6 +1,6 @@
 //! High level apis for sessions
 
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use crate::utils::modelfile::Role;
 use axum::{
@@ -29,6 +29,7 @@ use crate::{
     daemon::{
         ApiJson, ApiResponse, AppError, AppState,
         agent::{agent_start_params_from_modelfile, get_agent_start_params},
+        model::picked_modelfile,
     },
     utils::config::{PY_PORT, REMOTE_BOUND_PORT},
 };
@@ -70,6 +71,57 @@ fn target_port(remote: bool) -> u32 {
     if remote { REMOTE_BOUND_PORT } else { PY_PORT }
 }
 
+async fn session_params(
+    provider: impl ConfigProvider,
+    modelfile: Option<&str>,
+    port: u32,
+) -> Result<Option<(String, String)>, AppError> {
+    if let Some(text) = modelfile {
+        return agent_start_params_from_modelfile(text).map(Some);
+    }
+    if port == PY_PORT {
+        return Ok(None);
+    }
+
+    // the peer names a model, the system prompt comes from our own bundle
+    let ping = remote_ping(port).await.map_err(|_| {
+        AppError::ServiceUnavailable("Could not reach the remote model server".into())
+    })?;
+    let selected = ping.pointer("/model/selected").ok_or_else(|| {
+        AppError::Conflict("Update Tiles on the sharing device to report its model".into())
+    })?;
+    let selected = selected
+        .as_str()
+        .filter(|name| !name.is_empty())
+        .ok_or_else(|| {
+            AppError::Conflict("Select a downloaded model on the sharing device".into())
+        })?;
+    let dir = provider
+        .get_lib_dir()
+        .map_err(|e| AppError::InternalServerError(e.to_string()))?;
+    let path = picked_modelfile(&dir.join("modelfiles"), selected).ok_or_else(|| {
+        AppError::Conflict("This version of Tiles does not support the remote model".into())
+    })?;
+    let text =
+        std::fs::read_to_string(path).map_err(|e| AppError::InternalServerError(e.to_string()))?;
+    agent_start_params_from_modelfile(&text).map(Some)
+}
+
+async fn remote_ping(port: u32) -> anyhow::Result<serde_json::Value> {
+    let response = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(5))
+        .build()?
+        .get(format!("http://127.0.0.1:{port}/ping"))
+        .send()
+        .await?;
+    anyhow::ensure!(response.status().is_success());
+    let body = axum::body::Body::from_stream(response.bytes_stream());
+    let bytes = axum::body::to_bytes(body, 16 * 1024).await?;
+    Ok(serde_json::from_slice(&bytes)?)
+}
+
 // the account and the model come from the daemon, so clients that still send
 // `user_id` or `model_used` have them ignored
 #[derive(Deserialize)]
@@ -103,18 +155,16 @@ async fn create_session(
     body: Bytes,
 ) -> Result<impl IntoResponse, AppError> {
     let request = new_session_request_from_body(&body)?;
-    let from_modelfile = request
-        .modelfile
-        .as_deref()
-        .map(agent_start_params_from_modelfile)
-        .transpose()?;
+    let port = target_port(request.remote);
+    let from_modelfile =
+        session_params(DefaultProvider, request.modelfile.as_deref(), port).await?;
     do_create_session_on_port(
         state,
         pi::new,
         DefaultProvider,
         get_current_model,
         from_modelfile,
-        target_port(request.remote),
+        port,
     )
     .await
 }
@@ -266,18 +316,15 @@ async fn resume_session(
         .map_err(|e| AppError::InternalServerError(e.to_string()))?;
     let turns = load_chat_turns(&chat_db_conn, &resume.session_id)?;
     let history = newest_turns(&turns, history_budget(get_pi_context_window()));
-    let from_modelfile = resume
-        .modelfile
-        .as_deref()
-        .map(agent_start_params_from_modelfile)
-        .transpose()?;
+    let port = target_port(resume.remote);
+    let from_modelfile = session_params(DefaultProvider, resume.modelfile.as_deref(), port).await?;
     do_resume_session_on_port(
         state,
         pi::new,
         DefaultProvider,
         get_current_model,
         from_modelfile,
-        target_port(resume.remote),
+        port,
         resume.session_id,
         history,
     )
@@ -1222,6 +1269,121 @@ printf '{{"type": "response", "id": "'"$id"'", "command": "get_state", "success"
         assert_eq!(session_id_in(res).await, "session_id");
         let agent = state.agent.lock().await;
         assert_eq!(agent.as_ref().unwrap().port, REMOTE_BOUND_PORT);
+    }
+
+    #[tokio::test]
+    async fn remote_chats_take_the_hosts_pick_and_the_local_prompt() {
+        use wiremock::{
+            Mock, MockServer, ResponseTemplate,
+            matchers::{method, path},
+        };
+
+        let host = MockServer::start().await;
+        let port = u32::from(host.address().port());
+        let root = tempdir().unwrap();
+        let provider = MockProvider {
+            tmp_path: root.path().to_owned(),
+        };
+        let dir = root.path().join("modelfiles");
+        fs::create_dir(&dir).unwrap();
+        fs::write(
+            dir.join("gemma-4-e2b-gguf"),
+            "FROM org/e2b:Q4_K_M\nSYSTEM local prompt\n",
+        )
+        .unwrap();
+        fs::write(dir.join("gemma-4-12b-gguf"), "FROM org/12b:Q4_K_M\n").unwrap();
+
+        Mock::given(method("GET"))
+            .and(path("/ping"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "model": {"state":"none", "selected":"org/e2b:Q4_K_M", "system":"ignored"}
+            })))
+            .expect(2)
+            .mount(&host)
+            .await;
+        let state = Arc::new(AppState::for_tests());
+        let params = session_params(provider.clone(), None, port).await.unwrap();
+        let picked = || Some("org/12b:Q4_K_M".into());
+        do_create_session_on_port(
+            state.clone(),
+            create_test_agent,
+            provider.clone(),
+            picked,
+            params,
+            port,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            state.agent_model.lock().unwrap().as_deref(),
+            Some("org/e2b:Q4_K_M")
+        );
+        assert_eq!(
+            state.agent.lock().await.as_ref().unwrap().system_prompt,
+            "local prompt"
+        );
+
+        *state.agent.lock().await = None;
+        let params = session_params(provider.clone(), None, port).await.unwrap();
+        do_resume_session_on_port(
+            state.clone(),
+            create_test_agent,
+            provider,
+            picked,
+            params,
+            port,
+            "existing".into(),
+            String::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            state.agent_model.lock().unwrap().as_deref(),
+            Some("org/e2b:Q4_K_M")
+        );
+        assert_eq!(state.agent.lock().await.as_ref().unwrap().port, port);
+    }
+
+    #[tokio::test]
+    async fn missing_or_unknown_remote_models_do_not_fall_back_to_the_local_default() {
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::path};
+
+        let host = MockServer::start().await;
+        let port = u32::from(host.address().port());
+        let root = tempdir().unwrap();
+        let provider = MockProvider {
+            tmp_path: root.path().to_owned(),
+        };
+        assert!(
+            session_params(provider.clone(), None, PY_PORT)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let explicit = session_params(provider.clone(), Some("FROM org/custom\n"), port)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(explicit.0, "org/custom");
+        for model in [
+            json!({"state":"none"}),
+            json!({"selected":null}),
+            json!({"selected":"org/unknown:Q4_K_M"}),
+        ] {
+            let _mock = Mock::given(path("/ping"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({"model":model})))
+                .expect(1)
+                .mount_as_scoped(&host)
+                .await;
+            assert!(matches!(
+                session_params(provider.clone(), None, port).await,
+                Err(AppError::Conflict(_))
+            ));
+        }
+        assert!(matches!(
+            session_params(provider, None, port).await,
+            Err(AppError::ServiceUnavailable(_))
+        ));
     }
 
     #[test]

@@ -5,6 +5,7 @@ use std::{collections::HashMap, str::FromStr, sync::Arc, time::Duration};
 
 use anyhow::{Context, Result, anyhow};
 use axum::body::Bytes;
+use dialog_ucan::time::TimeRange;
 use futures_util::{StreamExt, TryStreamExt};
 use iroh::{
     Endpoint, EndpointAddr, EndpointId, NET_REPORT_TIMEOUT, PublicKey, Signature,
@@ -30,12 +31,18 @@ use uuid::Uuid;
 use crate::{
     core::{
         account::{
-            self, get_did_from_public_key, get_public_key_from_did, get_random_bytes,
-            local::{
-                Capability, Token, TokenType, User, add_token, create_auth_invocation_token,
-                create_invocation_token, create_token, fetch_delegated_tokens, get_app_secret_key,
-                get_current_user, parse_invocation_token, verify_invocation,
+            self,
+            authz::{
+                TokenCreateRequest,
+                capability::Capability,
+                token::{
+                    POWERLINE_EXPIRATION_SECS, Token, TokenType, add_token,
+                    create_auth_invocation_token, create_invocation_token, create_token,
+                    fetch_delegated_tokens, parse_invocation_token, verify_invocation,
+                },
             },
+            get_did_from_public_key, get_public_key_from_did, get_random_bytes,
+            local::{User, get_app_secret_key, get_current_user},
         },
         chats::{SyncOp, create_db_channel, get_last_row_counter},
         network::{self, inference::RemoteInference, ticket::EndpointUserData},
@@ -417,7 +424,9 @@ async fn handle_device_link_events(
 
             let conn = get_db_conn(&DBTYPE::COMMON)?;
 
-            if let Err(err) = add_token(peer_delegation_token, &conn, nickname.as_deref()) {
+            if let Err(err) =
+                add_token(peer_delegation_token, conn.into(), nickname.as_deref()).await
+            {
                 let err_reason = format!("adding peer delegation token failed due to {:?}", err);
 
                 return handle_device_link_rejection_by_listener(
@@ -559,50 +568,33 @@ async fn handle_sync_events(
     }
 }
 
-async fn verify_invocation_token(auth_token: &str, msg: &NetworkMessage) -> Result<()> {
+async fn verify_invocation_token(auth_token: &str, msg: &NetworkMessage) -> Result<TimeRange> {
     let invocation = parse_invocation_token(auth_token)?;
     if invocation.issuer().as_str() != msg.from_did || invocation.audience().as_str() != msg.to_did
     {
         return Err(anyhow!("Invocation token not belong to sender"));
     }
-    verify_invocation(invocation).await
+    verify_invocation(invocation, get_db_conn(&DBTYPE::COMMON)?.into()).await
 }
 
-// TODO: A utils fn, shld be moved somewhere..
-
 /// Creats an Iroh endpoint. All the tiles communication references this endpoint
-pub async fn create_endpoint(user: &account::local::User) -> Result<Endpoint> {
+pub async fn create_endpoint(
+    user: &account::local::User,
+    relay: iroh::RelayMode,
+) -> Result<Endpoint> {
     info!("Creating endpoint for {}", user.user_id);
-    // In release mode, we will build the endpoint using
-    // tiles keypair in keychain
     let usr_data = EndpointUserData::new(
         &user.user_id,
         user.username.as_ref().unwrap_or(&user.user_id),
     );
-    // TODO: only reason this check if there is to prevent the keychain
-    // popup in dev. Dev key doesnt hav to be in keychain. While creating
-    // the private key, store it in file rather than keychain.
-    let endpoint = if !cfg!(debug_assertions) {
-        let secret_key = get_app_secret_key(&user.user_id)?;
-        Endpoint::builder(presets::N0)
-            .user_data_for_address_lookup(UserData::try_from(usr_data.to_string())?)
-            .secret_key(secret_key)
-            .bind()
-            .await
-            .map_err(<BindError as Into<anyhow::Error>>::into)?
-    } else {
-        Endpoint::builder(presets::N0)
-            .user_data_for_address_lookup(UserData::try_from(usr_data.to_string())?)
-            .bind()
-            .await
-            .map_err(<BindError as Into<anyhow::Error>>::into)?
-    };
-    if tokio::time::timeout(Duration::from_secs(API_TIMEOUT as u64), endpoint.online())
+    let secret_key = get_app_secret_key(&user.user_id)?;
+    let endpoint = Endpoint::builder(presets::N0)
+        .relay_mode(relay)
+        .user_data_for_address_lookup(UserData::try_from(usr_data.to_string())?)
+        .secret_key(secret_key)
+        .bind()
         .await
-        .is_err()
-    {
-        log::warn!("Not online, creating endpoint without relay")
-    };
+        .map_err(<BindError as Into<anyhow::Error>>::into)?;
     log::info!("creating endpoint::Endpoint addr: {:?}", endpoint.addr());
     Ok(endpoint)
 }
@@ -616,12 +608,7 @@ pub async fn start_network(
     caller_resp_sender: tokio::sync::mpsc::Sender<NetworkApiEvent>,
     remote_inference: Arc<RemoteInference>,
 ) -> Result<()> {
-    let did = if cfg!(debug_assertions) {
-        let pub_key = endpoint.id();
-        &get_did_from_public_key(pub_key.as_bytes())?
-    } else {
-        &user.user_id
-    };
+    let did = &user.user_id;
 
     // sender/recv for cross process communication with the tiles-network
     let (main_network_sender, main_network_recv) = mpsc::channel::<NetworkApiEvent>(10);
@@ -663,13 +650,6 @@ pub async fn start_network(
         )))
         .await?;
 
-    // Since in dev, we create endpoints randomly, at the initiator side
-    // we can use the DID derived from this, instead of actual ones
-    // for the network to form correctly
-    if cfg!(debug_assertions) {
-        println!("Use this DID {} in dev for testing", did);
-    };
-
     let mut main_network_recv = main_network_recv;
 
     // such that the main listener should only exit on StopNetwork event
@@ -708,6 +688,7 @@ pub async fn initiate_device_linking(link_token: &str, gossip: Gossip) -> Result
     let delegated_tokens =
         fetch_delegated_tokens(&delegation_token.aud_did, &conn, Some(TokenType::Linked))?;
 
+    let async_conn: tokio_rusqlite::Connection = conn.into();
     // Checking if this device already has a powerline ucan token to the issuer. If yes, send it. Else create a reverse ucan token that delegates all the caps to A
     let peer_delegation_token = if let Some(issuer_delegated_token) = delegated_tokens
         .into_iter()
@@ -717,16 +698,20 @@ pub async fn initiate_device_linking(link_token: &str, gossip: Gossip) -> Result
     } else {
         // create a reverse delegated token
         create_token(
-            &delegation_token.did,
-            user.username.as_deref(),
-            Capability::All,
+            TokenCreateRequest {
+                aud_nickname: user.username.clone(),
+                capability: Capability::All,
+                aud_did: delegation_token.did.clone(),
+                expiration_from_now_secs: POWERLINE_EXPIRATION_SECS,
+            },
+            async_conn.clone(),
         )
         .await?
     };
 
     // create invocation token
     let invocation_token =
-        create_invocation_token(vec![link_token], conn.into(), Capability::All).await?;
+        create_invocation_token(vec![link_token], async_conn, Capability::All).await?;
 
     let device_link_topic = format!("tiles:{}", delegation_token.did);
     let device_link_topic_id = create_topic_id(&device_link_topic);

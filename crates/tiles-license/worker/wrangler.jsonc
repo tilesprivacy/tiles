@@ -1,0 +1,134 @@
+{
+  "name": "tiles-license-sandbox",
+  "account_id": "e531d96572bcfc4edacf957949c536cd",
+  "main": "build/index.js",
+  "compatibility_date": "2026-12-02",
+  "routes": [{ "pattern": "sandbox-license.tiles.run", "custom_domain": true }],
+  "workers_dev": false,
+  "preview_urls": false,
+  "build": {
+    "command": "worker-build --release"
+  },
+  "observability": {
+    "enabled": true
+  },
+  "triggers": {
+    "crons": ["0 * * * *"]
+  },
+  "ratelimits": [
+    {
+      "name": "DEVICE_IP_LIMIT",
+      "namespace_id": "1001",
+      "simple": { "limit": 120, "period": 60 }
+    },
+    {
+      "name": "STATUS_DID_LIMIT",
+      "namespace_id": "1002",
+      "simple": { "limit": 60, "period": 60 }
+    },
+    {
+      "name": "RELAY_DID_LIMIT",
+      "namespace_id": "1003",
+      "simple": { "limit": 30, "period": 60 }
+    },
+    {
+      "name": "RELAY_BATCH_LIMIT",
+      "namespace_id": "1004",
+      "simple": { "limit": 10, "period": 60 }
+    },
+    {
+      "name": "ACTIVATE_DID_LIMIT",
+      "namespace_id": "1005",
+      "simple": { "limit": 5, "period": 60 }
+    },
+    {
+      "name": "REFRESH_DID_LIMIT",
+      "namespace_id": "1006",
+      "simple": { "limit": 10, "period": 60 }
+    },
+    {
+      "name": "DEACTIVATE_DID_LIMIT",
+      "namespace_id": "1007",
+      "simple": { "limit": 10, "period": 60 }
+    }
+  ],
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "tiles-license-sandbox",
+      "database_id": "3456cdac-3501-4c64-82b8-68de205541cd"
+    }
+  ],
+  "vars": {
+    "ALLOWED_AUTHORITIES": "[\"sandbox-license.tiles.run\"]",
+    "PASETO_ACTIVE_KID": "tiles-lic-sandbox-2026-12",
+    "RELAY_ALLOWED_IPS": "[\"140.245.4.242\"]",
+    "TOKEN_ISSUER": "https://sandbox-license.tiles.run",
+    "POLAR_API_URL": "https://sandbox-api.polar.sh",
+    "POLAR_ORGANIZATION_ID": "9ded69fd-7141-4df8-abe3-f45bea42bda8",
+    "POLAR_LICENSE_BENEFIT_ID": "7703e63a-e01e-4d9a-bd20-2fcde0c87648",
+    "POLAR_PLUS_PRODUCT_IDS": "[\"395dae99-bddf-4c37-bd9a-5aa81fa9ed79\",\"65c64461-fd27-4364-8cfa-de6641abcca5\"]",
+    "PASETO_PUBLIC_KEYS_JSON": "{\"keys\":[{\"kid\":\"tiles-lic-sandbox-2026-12\",\"paserk\":\"k4.public.AzME0O_sHRQ8WZM_z1bFERXfh5eqsbDD_GNr3Y1L9bk\",\"status\":\"active\",\"created_at\":\"2026-12-02T19:54:52Z\"}]}"
+  },
+  "env": {
+    "production": {
+      "name": "tiles-license",
+      "routes": [{ "pattern": "license.tiles.run", "custom_domain": true }],
+      "ratelimits": [
+        {
+          "name": "DEVICE_IP_LIMIT",
+          "namespace_id": "2001",
+          "simple": { "limit": 120, "period": 60 }
+        },
+        {
+          "name": "STATUS_DID_LIMIT",
+          "namespace_id": "2002",
+          "simple": { "limit": 60, "period": 60 }
+        },
+        {
+          "name": "RELAY_DID_LIMIT",
+          "namespace_id": "2003",
+          "simple": { "limit": 30, "period": 60 }
+        },
+        {
+          "name": "RELAY_BATCH_LIMIT",
+          "namespace_id": "2004",
+          "simple": { "limit": 10, "period": 60 }
+        },
+        {
+          "name": "ACTIVATE_DID_LIMIT",
+          "namespace_id": "2005",
+          "simple": { "limit": 5, "period": 60 }
+        },
+        {
+          "name": "REFRESH_DID_LIMIT",
+          "namespace_id": "2006",
+          "simple": { "limit": 10, "period": 60 }
+        },
+        {
+          "name": "DEACTIVATE_DID_LIMIT",
+          "namespace_id": "2007",
+          "simple": { "limit": 10, "period": 60 }
+        }
+      ],
+      "d1_databases": [
+        {
+          "binding": "DB",
+          "database_name": "tiles-license",
+          "database_id": "79d8b66c-7aea-4c47-8c12-60dcbb9ba241"
+        }
+      ],
+      "vars": {
+        "ALLOWED_AUTHORITIES": "[\"license.tiles.run\"]",
+        "PASETO_ACTIVE_KID": "tiles-lic-prod-2026-12",
+        "RELAY_ALLOWED_IPS": "[\"104.248.121.214\",\"2604:a880:400:d1:0:5:a458:7001\",\"138.197.187.47\",\"2a03:b0c0:3:f0:0:3:70c6:6000\",\"165.22.106.30\",\"2400:6180:0:d2:0:3:6810:c000\"]",
+        "TOKEN_ISSUER": "https://license.tiles.run",
+        "POLAR_API_URL": "https://api.polar.sh",
+        "POLAR_ORGANIZATION_ID": "028ca25d-5316-46a1-8771-28c6403d8348",
+        "POLAR_LICENSE_BENEFIT_ID": "5574aa23-e44b-4a1f-85e7-e017aa27b937",
+        "POLAR_PLUS_PRODUCT_IDS": "[\"e8338574-288a-42c3-93d6-b8c5e0fa0809\",\"f0322189-7db2-4707-9fa7-f8a70b7e87d1\"]",
+        "PASETO_PUBLIC_KEYS_JSON": "{\"keys\":[{\"kid\":\"tiles-lic-prod-2026-12\",\"paserk\":\"k4.public.Dr0sDH2Hn4po5vl7Boua5ZCEZVTrKVLg8Elu4ewdAi0\",\"status\":\"active\",\"created_at\":\"2026-12-17T14:10:04Z\"}]}"
+      }
+    }
+  }
+}

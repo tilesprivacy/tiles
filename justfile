@@ -2,14 +2,17 @@ default: check
 
 fmt:
     cargo fmt --all -- --check
+    cargo fmt --manifest-path crates/tiles-license/worker/Cargo.toml -- --check
 
 lint:
-    cargo clippy --all-targets -- -D warnings
+    cargo clippy --workspace --all-targets -- -D warnings
+    cargo clippy --manifest-path crates/tiles-license/worker/Cargo.toml --all-targets -- -D warnings
 
 check:
     just fmt
     just lint
-    cargo test
+    cargo test --workspace
+    cargo test --manifest-path crates/tiles-license/worker/Cargo.toml
     # just py_test
 
 serve:
