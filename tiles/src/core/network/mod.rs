@@ -595,6 +595,9 @@ pub async fn create_endpoint(
         .bind()
         .await
         .map_err(<BindError as Into<anyhow::Error>>::into)?;
+
+    let mdns = MdnsAddressLookup::builder().build(endpoint.id())?;
+    endpoint.address_lookup()?.add(mdns.clone());
     log::info!("creating endpoint::Endpoint addr: {:?}", endpoint.addr());
     Ok(endpoint)
 }
