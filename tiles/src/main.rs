@@ -519,7 +519,7 @@ pub async fn main() -> Result<(), Box<dyn Error>> {
             if !cli.flags.no_repl {
                 tiles_cli::run(&api, options)
                     .await
-                    .inspect_err(|e| eprintln!("Tiles failed to run due to {:?}", e))?;
+                    .map_err(|err| err.context("Tiles failed to run"))?;
             }
         }
         Some(Commands::GettingStarted(GettingStartedCommands::Run {
@@ -540,7 +540,7 @@ pub async fn main() -> Result<(), Box<dyn Error>> {
 
             tiles_cli::run(&api, options)
                 .await
-                .inspect_err(|e| eprintln!("Tiles failed to run due to {:?}", e))?;
+                .map_err(|err| err.context("Tiles failed to run"))?;
         }
         Some(Commands::GettingStarted(GettingStartedCommands::Ui { web })) => {
             if !web && web::open_desktop_app() {
