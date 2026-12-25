@@ -287,7 +287,18 @@ pub fn get_user(conn: &Connection, did: &str) -> Result<Option<User>> {
 
 pub fn save_root_account_db(db_conn: &Dbconn) -> Result<()> {
     let config = get_or_create_config(DefaultProvider)?;
-    let root_user = get_root_user_details(&config)?;
+    save_configured_root_account(db_conn, &config)
+}
+
+fn save_configured_root_account(db_conn: &Dbconn, config: &Table) -> Result<()> {
+    if !config.contains_key(ROOT_USER_CONFIG_KEY) {
+        return Ok(());
+    }
+    let root_user = get_root_user_details(config)?;
+    if root_user.id.is_empty() {
+        return Ok(());
+    }
+
     let user = User {
         id: Uuid::now_v7().to_string(),
         user_id: root_user.id,
@@ -655,6 +666,33 @@ pub mod tests {
 
     fn use_sample_keyring_store() -> Result<()> {
         keyring_core::set_default_store(keyring_core::sample::Store::new()?);
+        Ok(())
+    }
+
+    #[test]
+    fn root_account_is_saved_only_after_configuration() -> Result<()> {
+        let db = setup_db_conn_v2();
+        save_configured_root_account(&db, &Table::new())?;
+        let empty = toml::from_str("[root-user]\nid = ''\nnickname = ''")?;
+        save_configured_root_account(&db, &empty)?;
+        let count: i64 = db
+            .common
+            .query_row("SELECT COUNT(*) FROM users", [], |row| row.get(0))?;
+        assert_eq!(count, 0);
+
+        let configured = toml::from_str("[root-user]\nid = 'did:key:xyz'\nnickname = 'Desk'")?;
+        save_configured_root_account(&db, &configured)?;
+        let user = get_current_user(&db.common)?;
+        assert!(user.root);
+        assert_eq!(user.user_id, "did:key:xyz");
+        Ok(())
+    }
+
+    #[test]
+    fn malformed_root_account_still_fails_initialization() -> Result<()> {
+        let db = setup_db_conn_v2();
+        let config = toml::from_str("[root-user]\nid = 42\nnickname = ''")?;
+        assert!(save_configured_root_account(&db, &config).is_err());
         Ok(())
     }
 

@@ -596,8 +596,11 @@ pub async fn create_endpoint(
         .await
         .map_err(<BindError as Into<anyhow::Error>>::into)?;
 
-    let mdns = MdnsAddressLookup::builder().build(endpoint.id())?;
-    endpoint.address_lookup()?.add(mdns.clone());
+    match MdnsAddressLookup::builder().build(endpoint.id()) {
+        Ok(mdns) => endpoint.address_lookup()?.add(mdns),
+        Err(err) => log::warn!("Failed to initialize mDNS: {err}"),
+    }
+
     log::info!("creating endpoint::Endpoint addr: {:?}", endpoint.addr());
     Ok(endpoint)
 }
