@@ -31,7 +31,10 @@ pub fn init() -> Result<Dbconn> {
     config_provider
         .get_or_create_data_dir()
         .context("Failed to create data dir")?;
-    init_db()
+
+    let db_conn = init_db()?;
+    init_account(&db_conn)?;
+    Ok(db_conn)
 }
 
 pub fn init_account(db_conn: &Dbconn) -> Result<()> {
