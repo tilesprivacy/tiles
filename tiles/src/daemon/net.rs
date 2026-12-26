@@ -1,8 +1,8 @@
 //! Tilekit apis related to networking
 
-use std::convert::Infallible;
 use std::sync::Arc;
 use std::time::Duration;
+use std::{collections::HashMap, convert::Infallible};
 
 use crate::core::account::authz::{
     TokenCreateRequest,
@@ -11,6 +11,7 @@ use crate::core::account::authz::{
 };
 use crate::core::account::local::{UserQueryOptions, fetch_users, get_current_user};
 use crate::core::network::inference::{RemoteInference, connect};
+use crate::core::network::lan::{self, LanComms, LanPeerInfo, process_local_peer_discovery};
 use crate::core::network::{
     self as core_network, create_endpoint, get_full_alpns, get_unshare_alpns,
 };
@@ -18,6 +19,7 @@ use crate::core::storage::db::get_db_conn;
 use crate::daemon::server::ping_server;
 use crate::daemon::{ApiJson, ApiResponse, AppError, AppState, SimpleResponse};
 use anyhow::{Result, anyhow};
+
 use axum::response::Sse;
 use axum::response::sse::{Event, KeepAlive};
 use axum::{
@@ -33,12 +35,12 @@ use iroh_blobs::store::mem::MemStore;
 use iroh_gossip::Gossip;
 use serde::{Deserialize, Serialize};
 use tiles_license_core::token::Claims;
+use tokio::sync::RwLock as AsyncRwLock;
 use tokio::sync::mpsc::{self, Sender};
 use tokio_rusqlite::rusqlite::Connection;
 use tokio_stream::wrappers::ReceiverStream;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
-
 pub const API_TIMEOUT: u16 = 30;
 const DEV_RELAYS: bool = cfg!(all(debug_assertions, not(test)));
 
@@ -51,6 +53,7 @@ pub struct NetworkState {
     pub gossip: Gossip,
     pub blob_mem_store: MemStore,
     pub remote_inference: Arc<RemoteInference>,
+    pub local_peer_info: Arc<AsyncRwLock<HashMap<String, LanPeerInfo>>>,
 }
 
 /// Events emitted as part of other tile's processes communicating with the main network
@@ -132,6 +135,8 @@ pub fn network_router() -> Router<Arc<AppState>> {
             "/v1/tilekit/net/inference/status",
             get(get_remote_inference_status),
         )
+        .route("/v1/tilekit/peers/lan/info", get(get_lan_peer_info))
+        .route("/v1/tilekit/net/lan/send", post(send_lan_msg))
 }
 
 /// Starts a p2p iroh endpoint and creates a gossip network for the device over which all the message based communication btw peers happen
@@ -181,21 +186,31 @@ async fn start(
         _ if DEV_RELAYS => (default_relay_mode(), None),
         _ => (RelayMode::Disabled, None),
     };
-    let endpoint = create_endpoint(&user, mode)
+    let (endpoint, mdns) = create_endpoint(&user, mode)
         .await
         .map_err(|e| AppError::CannotProcess(e.to_string()))?;
+    let local_peer_info = Arc::new(AsyncRwLock::new(HashMap::new()));
+    if let Some(mdns) = mdns {
+        let events = mdns.subscribe().await;
+        let discovery = process_local_peer_discovery(events, Arc::clone(&local_peer_info));
+        tokio::spawn(endpoint.closed().run_until(discovery));
+    }
     if wait_for_relay(&endpoint, license_id).await.is_err() {
         log::warn!("relay timed out, continuing with direct connections");
     }
 
     let (api_resp_sendx, mut api_resp_recvx) = mpsc::channel::<NetworkApiEvent>(10);
 
+    let lan_comms = LanComms {
+        local_peer_info: local_peer_info.clone(),
+    };
     let remote_inference = Arc::new(RemoteInference::new());
     let handle = tokio::spawn(core_network::start_network(
         user,
         endpoint.clone(),
         api_resp_sendx,
         Arc::clone(&remote_inference),
+        lan_comms,
     ));
 
     match tokio::time::timeout(
@@ -213,6 +228,7 @@ async fn start(
                 gossip,
                 blob_mem_store: mem_store,
                 remote_inference,
+                local_peer_info,
             })
         }
         Ok(Some(_) | None) => {
@@ -632,6 +648,53 @@ pub async fn get_remote_inference_status(
             "Failed to fetch the network state".to_string(),
         ))
     }
+}
+
+pub async fn get_lan_peer_info(
+    State(state): State<Arc<AppState>>,
+) -> Result<impl IntoResponse, AppError> {
+    let local_peer_info = state
+        .network_state
+        .read()
+        .await
+        .as_ref()
+        .map(|net| Arc::clone(&net.local_peer_info))
+        .ok_or_else(|| AppError::CannotProcess("Failed to fetch the network state".to_string()))?;
+    let peers = local_peer_info.read().await;
+    let info_list: Vec<_> = peers.values().collect();
+    Ok(ApiResponse::success(info_list).into_response())
+}
+
+pub async fn send_lan_msg(
+    State(state): State<Arc<AppState>>,
+    ApiJson(params): ApiJson<serde_json::Value>,
+) -> Result<impl IntoResponse, AppError> {
+    let sender_did = if let Some(did) = params["did"].as_str() {
+        did
+    } else {
+        return Err(AppError::BadRequest("Expected DID as param".to_string()));
+    };
+
+    let msg = if let Some(msg) = params["msg"].as_str() {
+        msg
+    } else {
+        return Err(AppError::BadRequest("Expected msg as param".to_string()));
+    };
+
+    let endpoint = state
+        .network_state
+        .read()
+        .await
+        .as_ref()
+        .map(|net| net.endpoint.clone())
+        .ok_or_else(|| AppError::CannotProcess("Failed to fetch network state".to_string()))?;
+
+    lan::send(endpoint, sender_did, msg)
+        .await
+        .map_err(|err| AppError::CannotProcess(err.to_string()))?;
+    Ok(ApiResponse::success(SimpleResponse {
+        message: "msg send success".to_string(),
+    }))
 }
 
 pub fn get_did_from_device_handle(handle: String, common_db_conn: &Connection) -> Result<String> {

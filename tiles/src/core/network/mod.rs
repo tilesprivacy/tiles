@@ -45,7 +45,7 @@ use crate::{
             local::{User, get_app_secret_key, get_current_user},
         },
         chats::{SyncOp, create_db_channel, get_last_row_counter},
-        network::{self, inference::RemoteInference, ticket::EndpointUserData},
+        network::{self, inference::RemoteInference, lan::LanComms, ticket::EndpointUserData},
         storage::db::{DBTYPE, get_db_conn},
     },
     daemon::net::{API_TIMEOUT, NetworkApiEvent},
@@ -61,6 +61,8 @@ use owo_colors::OwoColorize;
 use sha2::{Digest, Sha256};
 
 pub mod inference;
+pub mod lan;
+
 // 50 mb
 const MAX_DOWNLOADED_BYTES: usize = 50 * 1024 * 1024;
 const MAX_MESSAGE_AGE_MILLI_SECS: u64 = 5 * 60 * 1000;
@@ -581,7 +583,7 @@ async fn verify_invocation_token(auth_token: &str, msg: &NetworkMessage) -> Resu
 pub async fn create_endpoint(
     user: &account::local::User,
     relay: iroh::RelayMode,
-) -> Result<Endpoint> {
+) -> Result<(Endpoint, Option<MdnsAddressLookup>)> {
     info!("Creating endpoint for {}", user.user_id);
     let usr_data = EndpointUserData::new(
         &user.user_id,
@@ -596,13 +598,19 @@ pub async fn create_endpoint(
         .await
         .map_err(<BindError as Into<anyhow::Error>>::into)?;
 
-    match MdnsAddressLookup::builder().build(endpoint.id()) {
-        Ok(mdns) => endpoint.address_lookup()?.add(mdns),
-        Err(err) => log::warn!("Failed to initialize mDNS: {err}"),
-    }
+    let opt_mdns = match MdnsAddressLookup::builder().build(endpoint.id()) {
+        Ok(mdns) => {
+            endpoint.address_lookup()?.add(mdns.clone());
+            Some(mdns)
+        }
+        Err(err) => {
+            log::warn!("Failed to initialize mDNS: {err}");
+            None
+        }
+    };
 
     log::info!("creating endpoint::Endpoint addr: {:?}", endpoint.addr());
-    Ok(endpoint)
+    Ok((endpoint, opt_mdns))
 }
 
 /// Starts tiles network in background
@@ -613,6 +621,7 @@ pub async fn start_network(
     endpoint: Endpoint,
     caller_resp_sender: tokio::sync::mpsc::Sender<NetworkApiEvent>,
     remote_inference: Arc<RemoteInference>,
+    lan_comms: LanComms,
 ) -> Result<()> {
     let did = &user.user_id;
 
@@ -622,7 +631,7 @@ pub async fn start_network(
     let network_topic = format!("tiles:{}", did);
     let network_topic_id = create_topic_id(&network_topic);
     let (gossip, router_recv, store) =
-        create_tiles_gossip_endpoint(&endpoint, remote_inference).await?;
+        create_tiles_gossip_endpoint(&endpoint, remote_inference, lan_comms).await?;
     let (gossip_network_sender, gossip_network_receiver) =
         gossip.subscribe(network_topic_id, vec![]).await?.split();
 
@@ -902,6 +911,7 @@ pub async fn sync(
 pub(crate) async fn create_tiles_gossip_endpoint(
     endpoint: &Endpoint,
     remote_inference: Arc<RemoteInference>,
+    lan_comms: LanComms,
 ) -> Result<(Gossip, Router, MemStore)> {
     let gossip = Gossip::builder().spawn(endpoint.clone());
     let store = MemStore::new();
@@ -910,6 +920,7 @@ pub(crate) async fn create_tiles_gossip_endpoint(
         .accept(iroh_gossip::ALPN, gossip.clone())
         .accept(iroh_blobs::ALPN, blobs.clone())
         .accept(network::inference::ALPN, remote_inference)
+        .accept(network::lan::ALPN, lan_comms)
         .spawn();
 
     Ok((gossip, recv_router, store))
@@ -921,11 +932,17 @@ pub fn get_full_alpns() -> Vec<Vec<u8>> {
         iroh_gossip::ALPN.to_vec(),
         iroh_blobs::ALPN.to_vec(),
         network::inference::ALPN.to_vec(),
+        network::lan::ALPN.to_vec(),
     ]
 }
 
+/// ALPNs that should be still valid after unsharing remote inference
 pub fn get_unshare_alpns() -> Vec<Vec<u8>> {
-    vec![iroh_gossip::ALPN.to_vec(), iroh_blobs::ALPN.to_vec()]
+    vec![
+        iroh_gossip::ALPN.to_vec(),
+        iroh_blobs::ALPN.to_vec(),
+        network::lan::ALPN.to_vec(),
+    ]
 }
 pub fn create_endpoint_ticket(endpoint: Endpoint, handle: Option<String>) -> String {
     if handle.is_none() {
@@ -1597,12 +1614,15 @@ mod tests {
             .add(address_lookup);
 
         let inference = Arc::new(RemoteInference::new());
+        let lan_comms = || super::LanComms {
+            local_peer_info: Default::default(),
+        };
         let (_provider_gossip, provider_router, provider_store) =
-            super::create_tiles_gossip_endpoint(&provider_endpoint, inference.clone())
+            super::create_tiles_gossip_endpoint(&provider_endpoint, inference.clone(), lan_comms())
                 .await
                 .unwrap();
         let (_downloader_gossip, downloader_router, downloader_store) =
-            super::create_tiles_gossip_endpoint(&downloader_endpoint, inference.clone())
+            super::create_tiles_gossip_endpoint(&downloader_endpoint, inference, lan_comms())
                 .await
                 .unwrap();
 
