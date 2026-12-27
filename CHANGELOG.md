@@ -5,6 +5,12 @@ The format is based on https://keepachangelog.com/en/1.1.0/
 
 ## [Unreleased]
 
+## [0.5.4] - 2026-12-27
+
+### Added
+-  Share compute and sync chats over a local network (LAN), even without an internet connection. Devices must already be linked or have exchanged the required authorization tokens out of band.
+
+
 ## [0.5.3] - 2026-12-18
 
 Chat on your laptop and let your desktop run the model. With Tiles UI 0.2.3, you can pick a device right from the chat window. You can also lend a friend an hour of compute without syncing your chat history.

@@ -20,6 +20,9 @@ PKG_CLI_BIN_PATH="pkgroot/usr/local/bin"
 
 PKG_LIBS_PATH="pkgroot/usr/local/share/tiles"
 
+# preventing older artifacts to be included in the newer ones
+rm -rf pkgroot
+
 # CLI binary pkg install path
 mkdir -p "${PKG_CLI_BIN_PATH}"
 
@@ -75,12 +78,24 @@ done
 echo "Embedding the web UI and the Tiles app"
 ./scripts/fetch_tiles_ui.sh
 cp -r ui "${PKG_LIBS_PATH}/"
+
+APP_PLIST="desktop/Tiles.app/Contents/Info.plist"
+
+plutil -replace NSLocalNetworkUsageDescription \
+  -string "Tiles uses your local network to discover nearby devices, enable remote inference and sync data." \
+  "$APP_PLIST"
+
+plutil -replace NSBonjourServices \
+  -json '["_irohv1._udp"]' \
+  "$APP_PLIST"
+
 codesign --force \
   --sign "$DEVELOPER_ID_APPLICATION" \
   --options runtime \
   --timestamp \
   --strict \
   desktop/Tiles.app
+
 mkdir -p pkgroot/Applications
 rm -rf pkgroot/Applications/Tiles.app
 cp -R desktop/Tiles.app pkgroot/Applications/
@@ -119,7 +134,7 @@ for f in "${SERVER_DIR}/bin/llama-server" "${SERVER_DIR}/bin/"*.dylib; do
     "$f"
 done
 
-cp -r "${SERVER_DIR}" "${PKG_LIBS_PATH}"
+cp -a "${SERVER_DIR}" "${PKG_LIBS_PATH}"
 
 rm -rf "${PKG_LIBS_PATH}/server/__pycache__"
 rm -rf "${PKG_LIBS_PATH}/server/mem_agent/__pycache__"
