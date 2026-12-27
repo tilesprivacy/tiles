@@ -126,6 +126,16 @@ echo "🖥️ Embedding the web UI and the desktop app..."
 cp -r ui "${DIST_DIR}/tmp/"
 if [[ -d desktop ]]; then
   if [[ "${OS}" == "darwin" ]]; then
+    APP_PLIST="desktop/Tiles.app/Contents/Info.plist"
+
+    plutil -replace NSLocalNetworkUsageDescription \
+      -string "Tiles uses your local network to discover nearby devices, enable remote inference and sync data." \
+      "$APP_PLIST"
+
+    plutil -replace NSBonjourServices \
+      -json '["_irohv1._udp"]' \
+      "$APP_PLIST"
+
     codesign --force \
       --sign "$DEVELOPER_ID_APPLICATION" \
       --options runtime \

@@ -490,7 +490,7 @@ async fn share_remote_inference_ready(
     state: Arc<AppState>,
     params: ShareRemoteInferenceParams,
 ) -> Result<impl IntoResponse, AppError> {
-    let (endpoint, inference, license_id) = {
+    let (endpoint, inference, _license_id) = {
         let network_state = state.network_state.read().await;
         let net_state = network_state.as_ref().ok_or_else(|| {
             AppError::ServiceUnavailable("Network not up, please start network".to_string())
@@ -507,7 +507,7 @@ async fn share_remote_inference_ready(
         )
     };
 
-    wait_for_relay(&endpoint, license_id).await?;
+    // wait_for_relay(&endpoint, license_id).await?;
     let addr = endpoint.addr();
     log::info!("addr {:?}", addr);
     // This is to make sure we are dealing with the same remote inference clone after the endpoint online check
