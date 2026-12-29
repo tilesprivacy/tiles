@@ -20,6 +20,10 @@ on:
         description: "Existing tag whose release receives the assets (e.g. 0.4.18). Empty = run-page artifacts only."
         required: false
         default: ""
+      offline_tag:
+        description: "Existing tag to build the offline mac installer for (e.g. 0.5.4). It goes to R2, and the other jobs are skipped."
+        required: false
+        default: ""
 
 permissions:
   contents: read
@@ -29,6 +33,7 @@ env:
 
 jobs:
   build-linux:
+    if: inputs.offline_tag == ''
     runs-on: blacksmith-4vcpu-ubuntu-2404
     steps:
       # persist-credentials: false — nothing here pushes git changes, so the
@@ -78,6 +83,7 @@ jobs:
 
   # not signed or published yet, the tarball only lands on the run page
   build-mac:
+    if: inputs.offline_tag == ''
     runs-on: blacksmith-6vcpu-macos-latest
     env:
       # "-" is an ad-hoc signature, it needs no cert
@@ -113,6 +119,93 @@ jobs:
           name: mac-tarball
           path: dist/tiles-v*.tar.gz
           if-no-files-found: error
+
+  # signed, notarized, and too big for a github release because of the model
+  mac-offline:
+    if: inputs.offline_tag != ''
+    runs-on: blacksmith-6vcpu-macos-latest
+    timeout-minutes: 120
+    environment: release
+    env:
+      TAG: ${{ inputs.offline_tag }}
+      PKG_URL: https://download.tiles.run/tiles-${{ inputs.offline_tag }}-full-signed.pkg
+      DEVELOPER_ID_APPLICATION: "Developer ID Application: Tiles Privacy Technologies Private Limited (X75WZ823F4)"
+      DEVELOPER_ID_INSTALLER: "Developer ID Installer: Tiles Privacy Technologies Private Limited (X75WZ823F4)"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ inputs.offline_tag }}
+          persist-credentials: false
+
+      # fail before the slow part, and never replace a published installer
+      - name: Check the version
+        run: |
+          grep -qxF "version = \"${TAG}\"" tiles/Cargo.toml
+          status=$(curl -sI -o /dev/null -w '%{http_code}' "${PKG_URL}")
+          [[ "${status}" == 404 ]] || { echo "${PKG_URL} gave ${status}, expected 404"; exit 1; }
+
+      - name: Install tools
+        run: |
+          command -v just || brew install just
+          command -v pipx || brew install pipx
+          command -v aws || brew install awscli
+          pipx install "venvstacks @ git+https://github.com/lmstudio-ai/venvstacks.git@0.8.0"
+          pipx runpip venvstacks install "unearth<0.19"
+
+      - name: Set up signing
+        env:
+          APP_P12: ${{ secrets.MAC_APP_P12 }}
+          INSTALLER_P12: ${{ secrets.MAC_INSTALLER_P12 }}
+          CERTS_PASSWORD: ${{ secrets.MAC_CERTS_PASSWORD }}
+          NOTARY_KEY: ${{ secrets.NOTARY_KEY }}
+          NOTARY_KEY_ID: ${{ vars.NOTARY_KEY_ID }}
+          NOTARY_ISSUER_ID: ${{ vars.NOTARY_ISSUER_ID }}
+        run: |
+          umask 077
+          keychain="${RUNNER_TEMP}/signing.keychain-db"
+          password=$(openssl rand -hex 24)
+          security create-keychain -p "${password}" "${keychain}"
+          security set-keychain-settings -lut 21600 "${keychain}"
+          security unlock-keychain -p "${password}" "${keychain}"
+          security list-keychains -d user -s "${keychain}"
+          security default-keychain -s "${keychain}"
+
+          for p12 in "${APP_P12}" "${INSTALLER_P12}"; do
+            base64 -d <<< "${p12}" > "${RUNNER_TEMP}/cert.p12"
+            security import "${RUNNER_TEMP}/cert.p12" -k "${keychain}" -P "${CERTS_PASSWORD}" -T /usr/bin/codesign -T /usr/bin/productsign
+          done
+          # without this codesign waits for a popup nobody can click
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "${password}" "${keychain}" > /dev/null
+          security find-identity -v "${keychain}"
+
+          echo "${NOTARY_KEY}" > "${RUNNER_TEMP}/notary.p8"
+          xcrun notarytool store-credentials tiles-notary-profile --keychain "${keychain}" \
+            --key "${RUNNER_TEMP}/notary.p8" --key-id "${NOTARY_KEY_ID}" --issuer "${NOTARY_ISSUER_ID}"
+          rm "${RUNNER_TEMP}/cert.p12" "${RUNNER_TEMP}/notary.p8"
+
+      - name: Bundle the model
+        run: just bundle_model_pkg
+
+      - name: Build, sign and notarize
+        run: just bundle_pkg_full
+
+      - name: Check the installer
+        run: |
+          pkgutil --check-signature pkg/tiles-full.pkg
+          xcrun stapler validate pkg/tiles-full.pkg
+          spctl -a -vv -t install pkg/tiles-full.pkg
+          pkgroot/usr/local/bin/tiles --version
+          pkgroot/usr/local/share/tiles/server/bin/llama-server --version
+
+      - name: Upload to R2
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: auto
+          AWS_ENDPOINT_URL: https://e531d96572bcfc4edacf957949c536cd.r2.cloudflarestorage.com
+        run: |
+          aws s3 cp --no-progress pkg/tiles-full.pkg "s3://tilesprivacy/tiles-${TAG}-full-signed.pkg"
+          { echo "${PKG_URL}"; shasum -a 256 pkg/tiles-full.pkg; } >> "${GITHUB_STEP_SUMMARY}"
 
   publish-linux:
     runs-on: blacksmith-2vcpu-ubuntu-2404
