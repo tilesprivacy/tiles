@@ -1,0 +1,93 @@
+name: Offline Installer
+
+# Builds the mac installer that has the model inside, signs and notarizes it,
+# and uploads it to R2. The model makes it too big for a GitHub release.
+# Run it by hand for a tag (Actions tab -> Run workflow), it waits for an
+# approval. An installer that is already on R2 is never replaced, delete it
+# there first to build it again.
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing tag to build it for (e.g. 0.5.4)."
+        required: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  DEVELOPER_ID_APPLICATION: "Developer ID Application: Tiles Privacy Technologies Private Limited (X75WZ823F4)"
+  DEVELOPER_ID_INSTALLER: "Developer ID Installer: Tiles Privacy Technologies Private Limited (X75WZ823F4)"
+
+jobs:
+  offline-installer:
+    runs-on: blacksmith-6vcpu-macos-latest
+    timeout-minutes: 120
+    environment: release
+    env:
+      TAG: ${{ inputs.tag }}
+      PKG: tiles-${{ inputs.tag }}-full-signed.pkg
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      # before the tag's code, an older tag doesn't have the script
+      - name: Set up signing
+        env:
+          APP_P12: ${{ secrets.MAC_APP_P12 }}
+          INSTALLER_P12: ${{ secrets.MAC_INSTALLER_P12 }}
+          CERTS_PASSWORD: ${{ secrets.MAC_CERTS_PASSWORD }}
+          NOTARY_KEY: ${{ secrets.NOTARY_KEY }}
+          NOTARY_KEY_ID: ${{ vars.NOTARY_KEY_ID }}
+          NOTARY_ISSUER_ID: ${{ vars.NOTARY_ISSUER_ID }}
+        run: ./.github/scripts/mac_signing.sh
+
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ inputs.tag }}
+          persist-credentials: false
+
+      # fail before the slow part, and never replace a published installer
+      - name: Check the version
+        run: |
+          grep -qxF "version = \"${TAG}\"" tiles/Cargo.toml
+          status=$(curl -sI -o /dev/null -w '%{http_code}' "https://download.tiles.run/${PKG}")
+          [[ "${status}" == 404 ]] || { echo "${PKG} gave ${status}, expected 404"; exit 1; }
+
+      - name: Install tools
+        run: |
+          command -v just || brew install just
+          command -v pipx || brew install pipx
+          command -v aws || brew install awscli
+          pipx install "venvstacks @ git+https://github.com/lmstudio-ai/venvstacks.git@0.8.0"
+          pipx runpip venvstacks install "unearth<0.19"
+
+      - name: Bundle the model
+        run: just bundle_model_pkg
+
+      - name: Build, sign and notarize
+        run: |
+          just bundle_pkg_full
+          mv pkg/tiles-full.pkg "${PKG}"
+
+      - name: Check the installer
+        run: |
+          pkgutil --check-signature "${PKG}"
+          xcrun stapler validate "${PKG}"
+          spctl -a -vv -t install "${PKG}"
+          pkgroot/usr/local/bin/tiles --version
+          pkgroot/usr/local/share/tiles/server/bin/llama-server --version
+
+      - name: Upload to R2
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: auto
+          AWS_ENDPOINT_URL: https://e531d96572bcfc4edacf957949c536cd.r2.cloudflarestorage.com
+        run: |
+          aws s3 cp --progress-multiline --progress-frequency 30 "${PKG}" "s3://tilesprivacy/${PKG}"
+          echo "https://download.tiles.run/${PKG}" >> "${GITHUB_STEP_SUMMARY}"
+          shasum -a 256 "${PKG}" | tee -a "${GITHUB_STEP_SUMMARY}"
