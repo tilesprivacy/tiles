@@ -1,0 +1,222 @@
+name: Release
+
+# Runs whenever any tag is pushed (stable, rc, nightly). Builds the Linux
+# (x86_64) tarball, and the signed mac tarball and installer, then puts them in
+# a draft GitHub release with one checksums.txt. A person publishes the draft.
+# The Linux tarball ships the CPU build of llama.cpp, and Tiles downloads the
+# GPU engine on first run.
+#
+# The mac job holds the signing keys, so it waits for an approval.
+#
+# To rebuild a release, run it by hand with `tag` (Actions tab -> Run workflow).
+# It builds that tag's code and replaces the files on GitHub and the installer
+# on R2. The title and notes are left alone, and a published release stays
+# published. Without `tag` it builds the chosen branch and publishes nothing.
+#
+# The offline mac installer has its own workflow, offline-installer.yml.
+
+on:
+  push:
+    tags: ["*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing tag to rebuild and update the release of (e.g. 0.5.4). Empty = only build the chosen branch."
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+# overlapping rebuilds could leave r2 and github with different files
+concurrency:
+  group: release-${{ inputs.tag || github.ref_name }}
+
+env:
+  CARGO_TERM_COLOR: always
+  # empty when nothing gets published
+  RELEASE_TAG: ${{ inputs.tag || (github.event_name == 'push' && github.ref_name) || '' }}
+  DEVELOPER_ID_APPLICATION: "Developer ID Application: Tiles Privacy Technologies Private Limited (X75WZ823F4)"
+  DEVELOPER_ID_INSTALLER: "Developer ID Installer: Tiles Privacy Technologies Private Limited (X75WZ823F4)"
+
+jobs:
+  build-linux:
+    runs-on: blacksmith-4vcpu-ubuntu-2404
+    steps:
+      # persist-credentials: false — nothing here pushes git changes, so the
+      # write-capable token has no business sitting in .git/config for the
+      # rest of the job. The release upload uses the GITHUB_TOKEN env below.
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.RELEASE_TAG && format('refs/tags/{0}', env.RELEASE_TAG) || github.ref }}
+          persist-credentials: false
+
+      # No dtolnay/rust-toolchain here: its toolchain input is required and
+      # hardcoding it drifts from the repo pin. Runners ship rustup, which
+      # auto-installs the exact toolchain from rust-toolchain.toml on first use.
+
+      - name: Cache cargo build
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-release-${{ hashFiles('**/Cargo.lock') }}
+
+      - name: Install native dependencies and tools
+        run: |
+          sudo apt-get update && sudo apt-get install -y libdbus-1-dev pkg-config jq
+          # venvstacks 0.8.0 final was never uploaded to PyPI; install from the git tag
+          pipx install "venvstacks @ git+https://github.com/lmstudio-ai/venvstacks.git@0.8.0"
+          # unearth 0.19 breaks the pdm this venvstacks needs
+          pipx runpip venvstacks install "unearth<0.19"
+
+      - name: Install just
+        run: command -v just || cargo install just
+
+      - name: Fetch llama-server
+        run: ./scripts/fetch_llama_server.sh
+
+      - name: Build bundle
+        run: just bundle
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-linux
+          path: dist/tiles-v*.tar.gz
+          if-no-files-found: error
+
+  build-mac:
+    # it replaces the installer on r2, so linux has to work first
+    needs: build-linux
+    runs-on: blacksmith-6vcpu-macos-latest
+    timeout-minutes: 60
+    environment: release
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      # before the tag's code, an older tag doesn't have the script
+      - name: Set up signing
+        env:
+          APP_P12: ${{ secrets.MAC_APP_P12 }}
+          INSTALLER_P12: ${{ secrets.MAC_INSTALLER_P12 }}
+          CERTS_PASSWORD: ${{ secrets.MAC_CERTS_PASSWORD }}
+          NOTARY_KEY: ${{ secrets.NOTARY_KEY }}
+          NOTARY_KEY_ID: ${{ vars.NOTARY_KEY_ID }}
+          NOTARY_ISSUER_ID: ${{ vars.NOTARY_ISSUER_ID }}
+        run: ./.github/scripts/mac_signing.sh
+
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.RELEASE_TAG && format('refs/tags/{0}', env.RELEASE_TAG) || github.ref }}
+          persist-credentials: false
+
+      # the installer is named after the version, so a wrong one could replace
+      # another release's file. only a rebuild by hand may replace its own
+      - name: Check the version
+        if: env.RELEASE_TAG != ''
+        run: |
+          grep -qxF "version = \"${RELEASE_TAG}\"" tiles/Cargo.toml || { echo "tiles/Cargo.toml isn't at ${RELEASE_TAG}"; exit 1; }
+          if [[ "${GITHUB_EVENT_NAME}" == push ]]; then
+            pkg="tiles-${RELEASE_TAG}-signed.pkg"
+            status=$(curl -sI -o /dev/null -w '%{http_code}' "https://download.tiles.run/${pkg}")
+            [[ "${status}" == 404 ]] || { echo "${pkg} gave ${status}, expected 404"; exit 1; }
+          fi
+
+      # no cargo cache, what we sign is built from scratch
+      - name: Install tools
+        run: |
+          command -v just || brew install just
+          command -v pipx || brew install pipx
+          command -v aws || brew install awscli
+          pipx install "venvstacks @ git+https://github.com/lmstudio-ai/venvstacks.git@0.8.0"
+          pipx runpip venvstacks install "unearth<0.19"
+
+      - name: Build the tarball
+        run: just bundle
+
+      - name: Build the installer
+        run: |
+          just bundle_pkg
+          mv pkg/tiles-*-signed.pkg dist/
+
+      - name: Check both
+        run: |
+          pkgutil --check-signature dist/tiles-*-signed.pkg
+          xcrun stapler validate dist/tiles-*-signed.pkg
+          spctl -a -vv -t install dist/tiles-*-signed.pkg
+          mkdir "${RUNNER_TEMP}/tarball"
+          tar -xzf dist/tiles-v*.tar.gz -C "${RUNNER_TEMP}/tarball"
+          for root in pkgroot/usr/local/share/tiles "${RUNNER_TEMP}/tarball"; do
+            codesign --verify --strict "${root}/pi/pi" "${root}/server/bin/llama-server"
+            "${root}/server/bin/llama-server" --version
+          done
+          for tiles in pkgroot/usr/local/bin/tiles "${RUNNER_TEMP}/tarball/tiles"; do
+            codesign --verify --strict "${tiles}"
+            "${tiles}" --version
+          done
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-mac
+          path: dist/tiles-*
+          if-no-files-found: error
+
+      - name: Upload the installer to R2
+        if: env.RELEASE_TAG != ''
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: auto
+          AWS_ENDPOINT_URL: https://e531d96572bcfc4edacf957949c536cd.r2.cloudflarestorage.com
+        run: |
+          pkg=$(basename dist/tiles-*-signed.pkg)
+          aws s3 cp --progress-multiline --progress-frequency 30 "dist/${pkg}" "s3://tilesprivacy/${pkg}"
+
+  publish:
+    runs-on: blacksmith-2vcpu-ubuntu-2404
+    needs: [build-linux, build-mac]
+    permissions:
+      contents: write
+    steps:
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          merge-multiple: true
+          path: dist
+
+      - name: Generate checksums
+        run: |
+          cd dist
+          sha256sum tiles-* > checksums.txt
+          tee -a "${GITHUB_STEP_SUMMARY}" < checksums.txt
+
+      # the other files are on the run page already
+      - name: Upload checksums
+        if: env.RELEASE_TAG == ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: checksums
+          path: dist/checksums.txt
+          if-no-files-found: error
+
+      - name: Upload to a draft GitHub release
+        if: env.RELEASE_TAG != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          if ! gh release view "${RELEASE_TAG}" > /dev/null; then
+            # an rc or nightly tag never becomes the latest release
+            prerelease=false
+            [[ "${RELEASE_TAG}" != *-* ]] || prerelease=true
+            gh release create "${RELEASE_TAG}" --draft --verify-tag --prerelease="${prerelease}" --title "${RELEASE_TAG}" --notes ""
+          fi
+          gh release upload "${RELEASE_TAG}" dist/* --clobber
