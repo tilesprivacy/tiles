@@ -76,6 +76,44 @@ jobs:
           path: dist/tiles-v*.tar.gz
           if-no-files-found: error
 
+  # not signed or published yet, the tarball only lands on the run page
+  build-mac:
+    runs-on: blacksmith-6vcpu-macos-latest
+    env:
+      # "-" is an ad-hoc signature, it needs no cert
+      DEVELOPER_ID_APPLICATION: "-"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Cache cargo build
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-release-${{ hashFiles('**/Cargo.lock') }}
+
+      - name: Install tools
+        run: |
+          command -v just || brew install just
+          command -v pipx || brew install pipx
+          # same pins as build-linux
+          pipx install "venvstacks @ git+https://github.com/lmstudio-ai/venvstacks.git@0.8.0"
+          pipx runpip venvstacks install "unearth<0.19"
+
+      - name: Build bundle
+        run: just bundle
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: mac-tarball
+          path: dist/tiles-v*.tar.gz
+          if-no-files-found: error
+
   publish-linux:
     runs-on: blacksmith-2vcpu-ubuntu-2404
     needs: build-linux
