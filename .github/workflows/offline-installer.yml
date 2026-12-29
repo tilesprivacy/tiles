@@ -16,6 +16,10 @@ on:
 permissions:
   contents: read
 
+# a second run waits, then finds the installer on r2 and stops
+concurrency:
+  group: offline-installer-${{ inputs.tag }}
+
 env:
   CARGO_TERM_COLOR: always
   DEVELOPER_ID_APPLICATION: "Developer ID Application: Tiles Privacy Technologies Private Limited (X75WZ823F4)"

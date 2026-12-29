@@ -28,10 +28,14 @@ on:
 permissions:
   contents: read
 
+# overlapping rebuilds could leave r2 and github with different files
+concurrency:
+  group: release-${{ inputs.tag || github.ref_name }}
+
 env:
   CARGO_TERM_COLOR: always
   # empty when nothing gets published
-  RELEASE_TAG: ${{ inputs.tag || (github.ref_type == 'tag' && github.ref_name) || '' }}
+  RELEASE_TAG: ${{ inputs.tag || (github.event_name == 'push' && github.ref_name) || '' }}
   DEVELOPER_ID_APPLICATION: "Developer ID Application: Tiles Privacy Technologies Private Limited (X75WZ823F4)"
   DEVELOPER_ID_INSTALLER: "Developer ID Installer: Tiles Privacy Technologies Private Limited (X75WZ823F4)"
 
@@ -86,6 +90,8 @@ jobs:
           if-no-files-found: error
 
   build-mac:
+    # it replaces the installer on r2, so linux has to work first
+    needs: build-linux
     runs-on: blacksmith-6vcpu-macos-latest
     timeout-minutes: 60
     environment: release
